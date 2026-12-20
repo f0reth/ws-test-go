@@ -10,13 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 	"github.com/go-stomp/stomp/v3/frame"
-)
-
-const (
-	stompSubprotocol = "v12.stomp"
-	timeTopic        = "/topic/time"
 )
 
 var errStompDisconnect = errors.New("client sent DISCONNECT")
@@ -103,7 +100,7 @@ func (s *stompSession) handle(f *frame.Frame) error {
 		if s.sub != "" {
 			return errors.New("only one subscription is allowed")
 		}
-		if dest := f.Header.Get(frame.Destination); dest != timeTopic {
+		if dest := f.Header.Get(frame.Destination); dest != protocol.TimeTopic {
 			return fmt.Errorf("unknown destination %q", dest)
 		}
 		s.sub = id
@@ -154,7 +151,7 @@ func (s *stompSession) sendTime(now time.Time) error {
 	body := []byte(now.Format(time.RFC3339))
 	s.lastMsgID++
 	f := frame.New(frame.MESSAGE,
-		frame.Destination, timeTopic,
+		frame.Destination, protocol.TimeTopic,
 		frame.Subscription, s.sub,
 		frame.MessageId, strconv.Itoa(s.lastMsgID),
 		frame.ContentType, "text/plain",

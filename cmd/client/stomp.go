@@ -8,15 +8,15 @@ import (
 	"sync"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 	"github.com/go-stomp/stomp/v3"
 )
 
 const (
-	stompSubprotocol = "v12.stomp"
-	timeTopic        = "/topic/time"
-	maxTasks         = 8   // 同時処理数
-	maxQueued        = 256 // 処理待ちの上限。超えた分は破棄する
+	maxTasks  = 8   // 同時処理数
+	maxQueued = 256 // 処理待ちの上限。超えた分は破棄する
 
 	// サーバーからの heart-beat もデータもこの時間（+ライブラリの猶予5秒）届かなければ切断とみなす。
 	stompReadTimeout       = 10 * time.Second
@@ -46,7 +46,7 @@ func runStomp(ctx context.Context, url string, process func([]byte)) {
 	}
 	run(ctx, url, func(conn *websocket.Conn) error {
 		return receiveStomp(ctx, conn, queue)
-	}, stompSubprotocol)
+	}, protocol.STOMPSubprotocol)
 	close(queue)
 	log.Print("waiting for running tasks")
 	workers.Wait()
@@ -67,7 +67,7 @@ func receiveStomp(ctx context.Context, ws *websocket.Conn, queue chan<- []byte) 
 	}
 	defer conn.MustDisconnect()
 
-	sub, err := conn.Subscribe(timeTopic, stomp.AckAuto)
+	sub, err := conn.Subscribe(protocol.TimeTopic, stomp.AckAuto)
 	if err != nil {
 		return err
 	}

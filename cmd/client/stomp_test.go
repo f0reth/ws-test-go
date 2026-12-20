@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 	"github.com/go-stomp/stomp/v3/frame"
 )
@@ -23,7 +25,7 @@ func serveStomp(ctx context.Context, ws *websocket.Conn, count int) *frame.Reade
 	}
 	for i := range count {
 		f := frame.New(frame.MESSAGE,
-			frame.Destination, timeTopic,
+			frame.Destination, protocol.TimeTopic,
 			frame.Subscription, sub.Header.Get(frame.Id),
 			frame.MessageId, strconv.Itoa(i))
 		f.Body = []byte(strconv.Itoa(i))

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 )
 
@@ -72,10 +74,10 @@ func TestSendsAllLinesAndWaitsForReplies(t *testing.T) {
 
 func TestSendsLinesUpToSizeLimit(t *testing.T) {
 	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
-		conn.SetReadLimit(maxMessageSize)
+		conn.SetReadLimit(protocol.MaxEchoBytes)
 		echo(ctx, conn)
 	})
-	limit := strings.Repeat("x", maxMessageSize)
+	limit := strings.Repeat("x", protocol.MaxEchoBytes)
 	for _, newline := range []string{"", "\n", "\r\n"} {
 		if got := runWithTimeout(t, t.Context(), url, strings.NewReader(limit+newline)); got != limit+"\n" {
 			t.Errorf("newline %q: got %d bytes, want %d bytes", newline, len(got), len(limit)+1)

@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 )
 
@@ -26,12 +28,6 @@ const (
 	// 応答のない接続を検出するための ping。
 	pingInterval = 10 * time.Second
 	pingTimeout  = 10 * time.Second
-
-	// 返信待ちの上限。サーバーの maxTasks を超えると切断される。
-	maxPending = 8
-
-	// 送受信するメッセージの上限（バイト）。サーバーの maxMessageSize と揃える。
-	maxMessageSize = 64 << 10
 )
 
 func main() {
@@ -78,13 +74,13 @@ func runTime(ctx context.Context, url string, out io.Writer) {
 	})
 }
 
-// readLines は入力を1行ずつ lines に送る。maxMessageSize を超える行があれば、そこで入力を終える。
+// readLines は入力を1行ずつ lines に送る。protocol.MaxEchoBytes を超える行があれば、そこで入力を終える。
 func readLines(r io.Reader, lines chan<- string) error {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(nil, maxMessageSize+len("\r\n")) // 改行もバッファに入る
+	scanner.Buffer(nil, protocol.MaxEchoBytes+len("\r\n")) // 改行もバッファに入る
 	for scanner.Scan() {
 		line := scanner.Text()
-		if len(line) > maxMessageSize {
+		if len(line) > protocol.MaxEchoBytes {
 			return bufio.ErrTooLong
 		}
 		lines <- line
@@ -137,13 +133,13 @@ func dial(ctx context.Context, url string, subprotocols []string) (*websocket.Co
 // 再接続が必要ならエラーを返す。返信待ちのメッセージは再送しない。
 func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string, out io.Writer) error {
 	defer conn.CloseNow()
-	conn.SetReadLimit(maxMessageSize)
+	conn.SetReadLimit(protocol.MaxEchoBytes)
 
 	// 通信中に ctx がキャンセルされると正常に切断できないので、通信には別の Context を使う。
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
-	outbox := make(chan string, maxPending)
+	outbox := make(chan string, protocol.MaxEchoInFlight)
 	inbox := make(chan []byte)
 	errs := make(chan error, 3)
 	go func() { errs <- send(connCtx, conn, outbox) }()
@@ -154,7 +150,7 @@ func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string,
 	eof := false
 	for !eof || pending > 0 {
 		input := lines
-		if eof || pending == maxPending {
+		if eof || pending == protocol.MaxEchoInFlight {
 			input = nil
 		}
 		select {
@@ -172,7 +168,7 @@ func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string,
 				continue
 			}
 			pending++
-			outbox <- line // 容量が maxPending なのでブロックしない
+			outbox <- line // 容量が protocol.MaxEchoInFlight なのでブロックしない
 		case msg := <-inbox:
 			fmt.Fprintf(out, "%s\n", msg)
 			if pending > 0 {

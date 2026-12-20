@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 	"github.com/go-stomp/stomp/v3"
 )
@@ -13,13 +15,13 @@ func dialStomp(t *testing.T, url string) *stomp.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	ws, _, err := websocket.Dial(ctx, url+"/stomp", &websocket.DialOptions{Subprotocols: []string{stompSubprotocol}})
+	ws, _, err := websocket.Dial(ctx, url+"/stomp", &websocket.DialOptions{Subprotocols: []string{protocol.STOMPSubprotocol}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ws.CloseNow() })
-	if got := ws.Subprotocol(); got != stompSubprotocol {
-		t.Errorf("got subprotocol %q, want %q", got, stompSubprotocol)
+	if got := ws.Subprotocol(); got != protocol.STOMPSubprotocol {
+		t.Errorf("got subprotocol %q, want %q", got, protocol.STOMPSubprotocol)
 	}
 	conn, err := stomp.ConnectWithContext(ctx, websocket.NetConn(ctx, ws, websocket.MessageText))
 	if err != nil {
@@ -40,7 +42,7 @@ func subscribe(t *testing.T, conn *stomp.Conn, destination string) *stomp.Subscr
 func TestStomp(t *testing.T) {
 	srv := start(t, process)
 	conn := dialStomp(t, srv.url)
-	sub := subscribe(t, conn, timeTopic)
+	sub := subscribe(t, conn, protocol.TimeTopic)
 	for range 2 {
 		msg := wait(t, sub.C)
 		if msg.Err != nil {
@@ -60,7 +62,7 @@ func TestStomp(t *testing.T) {
 
 func TestStompShutdown(t *testing.T) {
 	srv := start(t, process)
-	sub := subscribe(t, dialStomp(t, srv.url), timeTopic)
+	sub := subscribe(t, dialStomp(t, srv.url), protocol.TimeTopic)
 	wait(t, sub.C)
 	srv.shutdown()
 	if msg := wait(t, sub.C); msg.Err == nil {
@@ -80,25 +82,25 @@ func TestStompRejectsUnknownDestination(t *testing.T) {
 
 func TestStompRejectsSecondSubscription(t *testing.T) {
 	conn := dialStomp(t, start(t, process).url)
-	subscribe(t, conn, timeTopic)
-	if msg := wait(t, subscribe(t, conn, timeTopic).C); msg.Err == nil {
+	subscribe(t, conn, protocol.TimeTopic)
+	if msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C); msg.Err == nil {
 		t.Errorf("got message %q, want error", msg.Body)
 	}
 }
 
 func TestStompCanResubscribe(t *testing.T) {
 	conn := dialStomp(t, start(t, process).url)
-	if err := subscribe(t, conn, timeTopic).Unsubscribe(); err != nil {
+	if err := subscribe(t, conn, protocol.TimeTopic).Unsubscribe(); err != nil {
 		t.Fatal(err)
 	}
-	if msg := wait(t, subscribe(t, conn, timeTopic).C); msg.Err != nil {
+	if msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C); msg.Err != nil {
 		t.Error(msg.Err)
 	}
 }
 
 func TestStompRejectsSend(t *testing.T) {
 	conn := dialStomp(t, start(t, process).url)
-	if err := conn.Send(timeTopic, "text/plain", []byte("x"), stomp.SendOpt.Receipt); err == nil {
+	if err := conn.Send(protocol.TimeTopic, "text/plain", []byte("x"), stomp.SendOpt.Receipt); err == nil {
 		t.Error("SEND was accepted")
 	}
 }

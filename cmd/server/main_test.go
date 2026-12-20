@@ -9,6 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 )
 
@@ -117,8 +119,8 @@ func TestSlowMessageDoesNotBlockOthers(t *testing.T) {
 
 func TestAcceptsMessagesUpToSizeLimit(t *testing.T) {
 	ctx, conn := dial(t, start(t, process).url+"/echo")
-	conn.SetReadLimit(maxMessageSize)
-	want := strings.Repeat("x", maxMessageSize)
+	conn.SetReadLimit(protocol.MaxEchoBytes)
+	want := strings.Repeat("x", protocol.MaxEchoBytes)
 	write(t, ctx, conn, want)
 	if got := read(t, ctx, conn); got != want {
 		t.Errorf("got %d bytes, want %d bytes", len(got), len(want))
@@ -130,7 +132,7 @@ func TestAcceptsMessagesUpToSizeLimit(t *testing.T) {
 // 返信を受け取ってすぐ次を送る限り、上限まで使い続けても切断されない。
 func TestAcceptsMessagesUpToConcurrencyLimit(t *testing.T) {
 	ctx, conn := dial(t, start(t, process).url+"/echo")
-	for range maxTasks {
+	for range protocol.MaxEchoInFlight {
 		write(t, ctx, conn, "x")
 	}
 	for range 10000 {
@@ -140,15 +142,15 @@ func TestAcceptsMessagesUpToConcurrencyLimit(t *testing.T) {
 }
 
 func TestDisconnectsOverConcurrencyLimit(t *testing.T) {
-	started, canceled := make(chan struct{}, maxTasks+1), make(chan struct{}, maxTasks+1)
+	started, canceled := make(chan struct{}, protocol.MaxEchoInFlight+1), make(chan struct{}, protocol.MaxEchoInFlight+1)
 	ctx, conn := dial(t, start(t, blockUntilCanceled(started, canceled)).url+"/echo")
-	for range maxTasks {
+	for range protocol.MaxEchoInFlight {
 		write(t, ctx, conn, "x")
 		wait(t, started)
 	}
 	write(t, ctx, conn, "x")
 	wantClose(t, ctx, conn, websocket.StatusPolicyViolation)
-	for range maxTasks {
+	for range protocol.MaxEchoInFlight {
 		wait(t, canceled)
 	}
 	if len(started) > 0 {
@@ -157,14 +159,14 @@ func TestDisconnectsOverConcurrencyLimit(t *testing.T) {
 }
 
 func TestDisconnectCancelsProcessing(t *testing.T) {
-	started, canceled := make(chan struct{}, maxTasks), make(chan struct{}, maxTasks)
+	started, canceled := make(chan struct{}, protocol.MaxEchoInFlight), make(chan struct{}, protocol.MaxEchoInFlight)
 	ctx, conn := dial(t, start(t, blockUntilCanceled(started, canceled)).url+"/echo")
-	for range maxTasks {
+	for range protocol.MaxEchoInFlight {
 		write(t, ctx, conn, "x")
 		wait(t, started)
 	}
 	conn.CloseNow()
-	for range maxTasks {
+	for range protocol.MaxEchoInFlight {
 		wait(t, canceled)
 	}
 }

@@ -13,13 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"ws-test/internal/protocol"
+
 	"github.com/coder/websocket"
 )
 
 const (
 	addr            = "localhost:8080"
-	maxTasks        = 8                // 1接続あたりの同時処理数。超えると切断する
-	maxMessageSize  = 64 << 10         // /echo で受信するメッセージの上限（バイト）。超えると切断する
 	writeTimeout    = 10 * time.Second // 1件の送信の上限。クライアントが受信を止めた場合に切断する
 	shutdownTimeout = 30 * time.Second // 処理中のメッセージと切断を待つ上限
 )
@@ -56,7 +56,7 @@ func run(ctx context.Context, ln net.Listener, process func(context.Context, []b
 	mux := http.NewServeMux()
 	mux.HandleFunc("/echo", s.serve(s.echo))
 	mux.HandleFunc("/time", s.serve(s.sendTime))
-	mux.HandleFunc("/stomp", s.serve(s.stomp, stompSubprotocol))
+	mux.HandleFunc("/stomp", s.serve(s.stomp, protocol.STOMPSubprotocol))
 	httpServer := &http.Server{Handler: mux}
 
 	serveErr := make(chan error, 1)
@@ -134,11 +134,11 @@ type message struct {
 // echo は双方向通信で、受信したメッセージを並列に処理して返信する。
 // 同時処理数の上限を超えて受信したら切断する。受信を止めて待つと、その間の切断を検知できないため。
 func (s *server) echo(ctx context.Context, conn *websocket.Conn) error {
-	conn.SetReadLimit(maxMessageSize)
+	conn.SetReadLimit(protocol.MaxEchoBytes)
 
 	ctx, cancel := context.WithCancel(ctx)
 	inbox := make(chan message)
-	replies := make(chan message, maxTasks) // 容量が maxTasks なので、処理側はブロックしない
+	replies := make(chan message, protocol.MaxEchoInFlight) // 容量が protocol.MaxEchoInFlight なので、処理側はブロックしない
 	readErr := make(chan error, 1)
 	go func() { readErr <- receive(ctx, conn, inbox) }()
 
@@ -160,7 +160,7 @@ func (s *server) echo(ctx context.Context, conn *websocket.Conn) error {
 		case err := <-readErr:
 			return err
 		case msg := <-input:
-			if running == maxTasks {
+			if running == protocol.MaxEchoInFlight {
 				conn.Close(websocket.StatusPolicyViolation, errTooManyTasks.Error())
 				return errTooManyTasks
 			}
