@@ -1,0 +1,292 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type testServer struct {
+	url      string
+	shutdown context.CancelFunc
+	done     chan error // run の戻り値
+}
+
+func start(t *testing.T, process func(context.Context, []byte) []byte) testServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, ln, process) }()
+	return testServer{"ws://" + ln.Addr().String(), cancel, done}
+}
+
+func dial(t *testing.T, url string) (context.Context, *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	conn, _, err := websocket.Dial(ctx, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	return ctx, conn
+}
+
+func write(t *testing.T, ctx context.Context, conn *websocket.Conn, msg string) {
+	t.Helper()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, ctx context.Context, conn *websocket.Conn) string {
+	t.Helper()
+	_, msg, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(msg)
+}
+
+// wantClose は切断されるまで読み、そのステータスを確認する。
+func wantClose(t *testing.T, ctx context.Context, conn *websocket.Conn, want websocket.StatusCode) {
+	t.Helper()
+	for {
+		_, _, err := conn.Read(ctx)
+		if err == nil {
+			continue
+		}
+		if got := websocket.CloseStatus(err); got != want {
+			t.Errorf("got close status %v (%v), want %v", got, err, want)
+		}
+		return
+	}
+}
+
+func wait[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout")
+		panic("unreachable")
+	}
+}
+
+func TestEcho(t *testing.T) {
+	ctx, conn := dial(t, start(t, process).url+"/echo")
+	for _, want := range []string{"hello", "こんにちは"} {
+		write(t, ctx, conn, want)
+		if got := read(t, ctx, conn); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestSlowMessageDoesNotBlockOthers(t *testing.T) {
+	release := make(chan struct{})
+	ctx, conn := dial(t, start(t, func(_ context.Context, msg []byte) []byte {
+		if string(msg) == "slow" {
+			<-release
+		}
+		return msg
+	}).url+"/echo")
+
+	write(t, ctx, conn, "slow")
+	write(t, ctx, conn, "fast")
+	if got := read(t, ctx, conn); got != "fast" {
+		t.Errorf("got %q, want fast", got)
+	}
+	close(release)
+	if got := read(t, ctx, conn); got != "slow" {
+		t.Errorf("got %q, want slow", got)
+	}
+}
+
+func TestAcceptsMessagesUpToSizeLimit(t *testing.T) {
+	ctx, conn := dial(t, start(t, process).url+"/echo")
+	conn.SetReadLimit(maxMessageSize)
+	want := strings.Repeat("x", maxMessageSize)
+	write(t, ctx, conn, want)
+	if got := read(t, ctx, conn); got != want {
+		t.Errorf("got %d bytes, want %d bytes", len(got), len(want))
+	}
+	write(t, ctx, conn, want+"x")
+	wantClose(t, ctx, conn, websocket.StatusMessageTooBig)
+}
+
+// 返信を受け取ってすぐ次を送る限り、上限まで使い続けても切断されない。
+func TestAcceptsMessagesUpToConcurrencyLimit(t *testing.T) {
+	ctx, conn := dial(t, start(t, process).url+"/echo")
+	for range maxTasks {
+		write(t, ctx, conn, "x")
+	}
+	for range 10000 {
+		read(t, ctx, conn)
+		write(t, ctx, conn, "x")
+	}
+}
+
+func TestDisconnectsOverConcurrencyLimit(t *testing.T) {
+	started, canceled := make(chan struct{}, maxTasks+1), make(chan struct{}, maxTasks+1)
+	ctx, conn := dial(t, start(t, blockUntilCanceled(started, canceled)).url+"/echo")
+	for range maxTasks {
+		write(t, ctx, conn, "x")
+		wait(t, started)
+	}
+	write(t, ctx, conn, "x")
+	wantClose(t, ctx, conn, websocket.StatusPolicyViolation)
+	for range maxTasks {
+		wait(t, canceled)
+	}
+	if len(started) > 0 {
+		t.Error("processed a message over the limit")
+	}
+}
+
+func TestDisconnectCancelsProcessing(t *testing.T) {
+	started, canceled := make(chan struct{}, maxTasks), make(chan struct{}, maxTasks)
+	ctx, conn := dial(t, start(t, blockUntilCanceled(started, canceled)).url+"/echo")
+	for range maxTasks {
+		write(t, ctx, conn, "x")
+		wait(t, started)
+	}
+	conn.CloseNow()
+	for range maxTasks {
+		wait(t, canceled)
+	}
+}
+
+func blockUntilCanceled(started, canceled chan<- struct{}) func(context.Context, []byte) []byte {
+	return func(ctx context.Context, msg []byte) []byte {
+		started <- struct{}{}
+		<-ctx.Done()
+		canceled <- struct{}{}
+		return msg
+	}
+}
+
+func TestShutdownFinishesProcessing(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := start(t, func(_ context.Context, msg []byte) []byte {
+		close(started)
+		<-release
+		return msg
+	})
+	ctx, conn := dial(t, srv.url+"/echo")
+
+	write(t, ctx, conn, "slow")
+	wait(t, started)
+	srv.shutdown()
+	select {
+	case err := <-srv.done:
+		t.Fatalf("stopped while processing: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+
+	if got := read(t, ctx, conn); got != "slow" {
+		t.Errorf("got %q, want slow", got)
+	}
+	wantClose(t, ctx, conn, websocket.StatusGoingAway)
+	if err := wait(t, srv.done); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestTime(t *testing.T) {
+	srv := start(t, process)
+	ctx, conn := dial(t, srv.url+"/time")
+	for range 2 {
+		if _, err := time.Parse(time.RFC3339, read(t, ctx, conn)); err != nil {
+			t.Error(err)
+		}
+	}
+	srv.shutdown()
+	wantClose(t, ctx, conn, websocket.StatusGoingAway)
+	if err := wait(t, srv.done); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestTimeRejectsClientMessage(t *testing.T) {
+	ctx, conn := dial(t, start(t, process).url+"/time")
+	write(t, ctx, conn, "hello")
+	wantClose(t, ctx, conn, websocket.StatusPolicyViolation)
+}
+
+// pipeListener は net.Pipe で接続する。バッファがないので、相手が受信しない限り送信はブロックする。
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l pipeListener) Close() error {
+	close(l.closed)
+	return nil
+}
+
+func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func (l pipeListener) dial(context.Context, string, string) (net.Conn, error) {
+	client, server := net.Pipe()
+	l.conns <- server
+	return client, nil
+}
+
+func TestDisconnectsClientThatStopsReading(t *testing.T) {
+	for path, msg := range map[string]string{
+		"/echo":  "x",
+		"/time":  "",
+		"/stomp": "CONNECT\naccept-version:1.2\n\n\x00",
+	} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, shutdown := context.WithCancel(t.Context())
+				ln := pipeListener{make(chan net.Conn), make(chan struct{})}
+				done := make(chan error, 1)
+				go func() { done <- run(ctx, ln, process) }()
+
+				client := &http.Client{Transport: &http.Transport{DialContext: ln.dial}}
+				conn, _, err := websocket.Dial(ctx, "ws://pipe"+path, &websocket.DialOptions{HTTPClient: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.CloseNow()
+				if msg != "" {
+					write(t, ctx, conn, msg)
+				}
+
+				time.Sleep(writeTimeout + 2*time.Second) // /time は1秒後に送信を始める
+				if _, got, err := conn.Read(t.Context()); err == nil {
+					t.Errorf("got message %q, want disconnection", got)
+				}
+				shutdown()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
