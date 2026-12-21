@@ -69,7 +69,7 @@ func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 	go func() {
 		defer close(lines)
 		defer endInput()
-		if err := readLines(in, lines); err != nil {
+		if err := readLines(inputCtx, in, lines); err != nil {
 			log.Printf("read input: %v", err)
 		}
 	}()
@@ -84,7 +84,7 @@ func runTime(ctx context.Context, url string, out io.Writer) {
 	})
 }
 
-func readLines(r io.Reader, lines chan<- string) error {
+func readLines(ctx context.Context, r io.Reader, lines chan<- string) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(nil, protocol.MaxEchoBytes+len("\r\n")) // 改行もバッファに入る
 	for scanner.Scan() {
@@ -92,7 +92,11 @@ func readLines(r io.Reader, lines chan<- string) error {
 		if len(line) > protocol.MaxEchoBytes {
 			return bufio.ErrTooLong
 		}
-		lines <- line
+		select {
+		case lines <- line:
+		case <-ctx.Done():
+			return nil
+		}
 	}
 	return scanner.Err()
 }

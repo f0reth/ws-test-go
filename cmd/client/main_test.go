@@ -59,6 +59,23 @@ func runWithTimeout(t *testing.T, ctx context.Context, url string, in io.Reader)
 	}
 }
 
+func TestReadLinesStopsWithUnsentInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- readLines(ctx, strings.NewReader("unsent\n"), make(chan string))
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("readLines blocked on unsent input")
+	}
+}
+
 func TestSendsAllLinesAndWaitsForReplies(t *testing.T) {
 	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) { echo(ctx, conn) })
 
