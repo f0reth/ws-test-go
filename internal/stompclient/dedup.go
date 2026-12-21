@@ -3,50 +3,56 @@ package stompclient
 import (
 	"sync"
 	"time"
+
+	"github.com/go-stomp/stomp/v3"
+)
+
+type keyState int
+
+const (
+	keyNew keyState = iota
+	keyRunning
+	keySucceeded
 )
 
 type dedup struct {
-	ttl   time.Duration
-	mu    sync.Mutex
-	ended *sync.Cond
-	done  map[string]bool
+	ttl       time.Duration
+	mu        sync.Mutex
+	running   map[string][]*stomp.Message // 値は処理中に届いた重複
+	succeeded map[string]struct{}
 }
 
 func newDedup(ttl time.Duration) *dedup {
-	d := &dedup{ttl: ttl, done: map[string]bool{}}
-	d.ended = sync.NewCond(&d.mu)
-	return d
+	return &dedup{ttl: ttl, running: map[string][]*stomp.Message{}, succeeded: map[string]struct{}{}}
 }
 
-// true を返したら、処理後に end を呼ぶ。
-func (d *dedup) begin(key string) bool {
+// keyNew を返したら、処理後に end を呼ぶ。keyRunning なら msg を預かり、end が返す。
+func (d *dedup) begin(key string, msg *stomp.Message) keyState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for {
-		done, ok := d.done[key]
-		if done {
-			return false
-		}
-		if !ok {
-			d.done[key] = false
-			return true
-		}
-		d.ended.Wait()
+	if _, ok := d.succeeded[key]; ok {
+		return keySucceeded
 	}
+	if held, ok := d.running[key]; ok {
+		d.running[key] = append(held, msg)
+		return keyRunning
+	}
+	d.running[key] = nil
+	return keyNew
 }
 
-func (d *dedup) end(key string, succeeded bool) {
+func (d *dedup) end(key string, succeeded bool) []*stomp.Message {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.ended.Broadcast()
-	if !succeeded {
-		delete(d.done, key)
-		return
+	held := d.running[key]
+	delete(d.running, key)
+	if succeeded {
+		d.succeeded[key] = struct{}{}
+		time.AfterFunc(d.ttl, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			delete(d.succeeded, key)
+		})
 	}
-	d.done[key] = true
-	time.AfterFunc(d.ttl, func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		delete(d.done, key)
-	})
+	return held
 }

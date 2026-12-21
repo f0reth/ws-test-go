@@ -1,62 +1,62 @@
 package stompclient
 
 import (
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/go-stomp/stomp/v3"
 )
 
 func TestDedupSkipsOnlySucceededKeys(t *testing.T) {
 	d := newDedup(time.Minute)
 	for _, succeeded := range []bool{false, true} {
-		if !d.begin("a") {
-			t.Fatal("skipped a key that has not succeeded")
+		if got := d.begin("a", nil); got != keyNew {
+			t.Fatalf("got %v for a key that has not succeeded, want keyNew", got)
 		}
 		d.end("a", succeeded)
 	}
-	if d.begin("a") {
-		t.Error("did not skip a succeeded key")
+	if got := d.begin("a", nil); got != keySucceeded {
+		t.Errorf("got %v for a succeeded key, want keySucceeded", got)
 	}
-	if !d.begin("b") {
-		t.Error("skipped another key")
+	if got := d.begin("b", nil); got != keyNew {
+		t.Errorf("got %v for another key, want keyNew", got)
 	}
 }
 
-func TestDedupWaitsForRunningKey(t *testing.T) {
+func TestDedupHoldsDuplicatesOfRunningKey(t *testing.T) {
 	for _, succeeded := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			d := newDedup(time.Minute)
-			d.begin("a")
-			result := make(chan bool, 1)
-			go func() { result <- d.begin("a") }()
-			synctest.Wait()
-			if len(result) > 0 {
-				t.Fatal("did not wait")
+		d := newDedup(time.Minute)
+		d.begin("a", &stomp.Message{})
+		dups := []*stomp.Message{{}, {}}
+		for _, msg := range dups {
+			if got := d.begin("a", msg); got != keyRunning {
+				t.Fatalf("got %v for a running key, want keyRunning", got)
 			}
-			d.end("a", succeeded)
-			if got := <-result; got == succeeded {
-				t.Errorf("succeeded %v: got %v, want %v", succeeded, got, !succeeded)
-			}
-		})
+		}
+		if got := d.end("a", succeeded); !slices.Equal(got, dups) {
+			t.Errorf("succeeded %v: got %v, want %v", succeeded, got, dups)
+		}
 	}
 }
 
 func TestDedupForgetsSucceededKeyAfterTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDedup(time.Minute)
-		d.begin("a")
+		d.begin("a", nil)
 		time.Sleep(time.Hour)
-		if len(d.done) != 1 {
+		if got := d.begin("a", nil); got != keyRunning {
 			t.Fatal("forgot the running key")
 		}
 		d.end("a", true)
 		time.Sleep(time.Minute - 1)
-		if d.begin("a") {
+		if got := d.begin("a", nil); got != keySucceeded {
 			t.Error("forgot the key before the TTL")
 		}
 		time.Sleep(1 * time.Nanosecond)
 		synctest.Wait()
-		if len(d.done) != 0 {
+		if len(d.succeeded) != 0 {
 			t.Error("did not forget the key after the TTL")
 		}
 	})

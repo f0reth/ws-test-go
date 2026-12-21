@@ -3,8 +3,10 @@ package stompclient
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -61,6 +63,16 @@ func waitDisconnect(r *frame.Reader) {
 		if f, err := r.Read(); err != nil || f != nil && f.Command == frame.DISCONNECT {
 			return
 		}
+	}
+}
+
+func forwardResponses(r *frame.Reader, responses chan<- string) {
+	for {
+		f, err := r.Read()
+		if err != nil || f.Command == frame.DISCONNECT {
+			return
+		}
+		responses <- f.Command + " " + f.Header.Get(frame.Id)
 	}
 }
 
@@ -237,14 +249,7 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 func TestAcksAfterProcessing(t *testing.T) {
 	acks := make(chan string, 2)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		r := serve(ctx, ws, 2)
-		for {
-			f, err := r.Read()
-			if err != nil || f.Command != frame.ACK {
-				return
-			}
-			acks <- f.Header.Get(frame.Id)
-		}
+		forwardResponses(serve(ctx, ws, 2), acks)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -261,7 +266,7 @@ func TestAcksAfterProcessing(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 		close(release[body])
-		if got, want := wait(t, acks), "ack-"+body; got != want {
+		if got, want := wait(t, acks), "ACK ack-"+body; got != want {
 			t.Errorf("got %s, want %s", got, want)
 		}
 	}
@@ -269,17 +274,10 @@ func TestAcksAfterProcessing(t *testing.T) {
 	wait(t, done)
 }
 
-func TestDoesNotAckFailedMessages(t *testing.T) {
-	acks := make(chan string, 2)
+func TestNacksFailedMessages(t *testing.T) {
+	responses := make(chan string, 2)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		r := serve(ctx, ws, 2)
-		for {
-			f, err := r.Read()
-			if err != nil || f.Command != frame.ACK {
-				return
-			}
-			acks <- f.Header.Get(frame.Id)
-		}
+		forwardResponses(serve(ctx, ws, 2), responses)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -292,8 +290,36 @@ func TestDoesNotAckFailedMessages(t *testing.T) {
 		}
 		return nil
 	})
-	if got := wait(t, acks); got != "ack-1" {
-		t.Errorf("got %s, want ack-1", got)
+	for _, want := range []string{"NACK ack-0", "ACK ack-1"} {
+		if got := wait(t, responses); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+	cancel()
+	wait(t, done)
+}
+
+func TestNacksMessagesOverCapacity(t *testing.T) {
+	responses := make(chan string, 2)
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		forwardResponses(serve(ctx, ws, 2), responses)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Concurrency, cfg.QueueSize = 1, 0
+	release := make(chan struct{})
+	done := start(t, ctx, url, cfg, func(*stomp.Message) error {
+		<-release
+		return nil
+	})
+	if got := wait(t, responses); got != "NACK ack-1" {
+		t.Errorf("got %s, want NACK ack-1", got)
+	}
+	close(release)
+	if got := wait(t, responses); got != "ACK ack-0" {
+		t.Errorf("got %s, want ACK ack-0", got)
 	}
 	cancel()
 	wait(t, done)
@@ -344,42 +370,64 @@ func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	}
 }
 
-func TestDoesNotRetryDuplicatesAfterCancel(t *testing.T) {
-	cfg := testConfig()
-	cfg.DedupKey = func(*stomp.Message) (string, error) { return "same", nil }
-	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		waitDisconnect(serve(ctx, ws, cfg.Concurrency))
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+func TestDuplicatesShareResultWithoutBlockingWorkers(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{{nil, "ACK"}, {errors.New("failed"), "NACK"}} {
+		t.Run(tt.want, func(t *testing.T) {
+			cfg := testConfig()
+			duplicates := cfg.Concurrency + 1
+			other := strconv.Itoa(duplicates) // 最後に届く、重複ではないメッセージ
+			cfg.DedupKey = func(msg *stomp.Message) (string, error) {
+				if string(msg.Body) == other {
+					return "other", nil
+				}
+				return "same", nil
+			}
+			responses := make(chan string, duplicates+1)
+			url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+				forwardResponses(serve(ctx, ws, duplicates+1), responses)
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	started, release := make(chan struct{}, cfg.Concurrency), make(chan struct{})
-	done := start(t, ctx, url, cfg, func(*stomp.Message) error {
-		started <- struct{}{}
-		<-release
-		return errors.New("failed")
-	})
-	wait(t, started)
-	time.Sleep(100 * time.Millisecond) // 残りのメッセージが待ち始めるのを待つ
-	cancel()
-	close(release)
-	wait(t, done)
-	if n := len(started); n > 0 {
-		t.Errorf("started %d more tasks after cancel", n)
+			release := make(chan struct{})
+			var processed atomic.Int32
+			done := start(t, ctx, url, cfg, func(msg *stomp.Message) error {
+				if string(msg.Body) == other {
+					return nil
+				}
+				processed.Add(1)
+				<-release
+				return tt.err
+			})
+			if got, want := wait(t, responses), "ACK ack-"+other; got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+			close(release)
+			got := map[string]bool{}
+			for range duplicates {
+				got[wait(t, responses)] = true
+			}
+			for i := range duplicates {
+				if want := tt.want + " ack-" + strconv.Itoa(i); !got[want] {
+					t.Errorf("missing %s in %v", want, got)
+				}
+			}
+			if n := processed.Load(); n != 1 {
+				t.Errorf("processed %d times, want 1", n)
+			}
+			cancel()
+			wait(t, done)
+		})
 	}
 }
 
-func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
-	acks := make(chan string, 3)
+func TestNacksMessagesWithoutDedupKey(t *testing.T) {
+	responses := make(chan string, 3)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		r := serve(ctx, ws, 3)
-		for {
-			f, err := r.Read()
-			if err != nil || f.Command != frame.ACK {
-				return
-			}
-			acks <- f.Header.Get(frame.Id)
-		}
+		forwardResponses(serve(ctx, ws, 3), responses)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -403,8 +451,10 @@ func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
 	if got := wait(t, processed); got != "2" {
 		t.Errorf("processed %s, want 2", got)
 	}
-	if got := wait(t, acks); got != "ack-2" {
-		t.Errorf("got %s, want ack-2", got)
+	for _, want := range []string{"NACK ack-0", "NACK ack-1", "ACK ack-2"} {
+		if got := wait(t, responses); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
 	}
 	cancel()
 	wait(t, done)
@@ -420,6 +470,9 @@ func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 			f, err := r.Read()
 			if err != nil {
 				return
+			}
+			if f.Command == frame.NACK { // 上限を超えた分
+				continue
 			}
 			commands <- f.Command
 			if f.Command == frame.DISCONNECT {
@@ -521,6 +574,18 @@ func TestPassesDestinationAndConnOpts(t *testing.T) {
 	wait(t, done)
 }
 
+func TestBlockedWriteTimesOut(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	timer := time.AfterFunc(2*time.Second, func() { peer.Close() })
+	defer timer.Stop()
+	conn := writeTimeoutConn{client, 20 * time.Millisecond}
+	if _, err := conn.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected write deadline, got %v", err)
+	}
+}
+
 func TestNewValidates(t *testing.T) {
 	handle := func(*stomp.Message) error { return nil }
 	if _, err := New("", testDestination, nil, DefaultConfig()); err == nil {
@@ -536,6 +601,7 @@ func TestNewValidates(t *testing.T) {
 		"Concurrency":       {func(c *Config) { c.Concurrency = 0 }, []string{"Concurrency"}},
 		"QueueSize":         {func(c *Config) { c.QueueSize = -1 }, []string{"QueueSize"}},
 		"DedupTTL":          {func(c *Config) { c.DedupTTL = 0 }, []string{"DedupTTL"}},
+		"WriteTimeout":      {func(c *Config) { c.WriteTimeout = 0 }, []string{"WriteTimeout"}},
 		"ConnectTimeout":    {func(c *Config) { c.ConnectTimeout = 0 }, []string{"ConnectTimeout"}},
 		"HeartBeatInterval": {func(c *Config) { c.HeartBeatInterval = -1 }, []string{"HeartBeatInterval"}},
 		"ReadTimeout":       {func(c *Config) { c.ReadTimeout = -1 }, []string{"ReadTimeout"}},

@@ -39,6 +39,26 @@ func subscribe(t *testing.T, conn *stomp.Conn, destination string) *stomp.Subscr
 	return sub
 }
 
+func TestMessageIDAcrossConnections(t *testing.T) {
+	srv := start(t, process)
+	var previous string
+	for range 2 {
+		conn := dialStomp(t, srv.url)
+		msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C)
+		if msg.Err != nil {
+			t.Fatal(msg.Err)
+		}
+		id := msg.Header.Get("message-id")
+		if id == "" || id == previous {
+			t.Fatalf("missing or repeated message-id %q", id)
+		}
+		previous = id
+		if err := conn.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestStomp(t *testing.T) {
 	srv := start(t, process)
 	conn := dialStomp(t, srv.url)
@@ -60,18 +80,18 @@ func TestStomp(t *testing.T) {
 	}
 }
 
-func TestStompAcceptsAck(t *testing.T) {
+func TestStompAcceptsAckAndNack(t *testing.T) {
 	conn := dialStomp(t, start(t, process).url)
 	sub, err := conn.Subscribe(protocol.TimeTopic, stomp.AckClientIndividual)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
+	for _, respond := range []func(*stomp.Message) error{conn.Ack, conn.Nack} {
 		msg := wait(t, sub.C)
 		if msg.Err != nil {
 			t.Fatal(msg.Err)
 		}
-		if err := conn.Ack(msg); err != nil {
+		if err := respond(msg); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -59,7 +59,7 @@ func process(msg *stomp.Message) error {
 }
 
 func dedupKey(msg *stomp.Message) (string, error) {
-	return string(msg.Body), nil // 時刻は1秒ごとに変わるので一意
+	return msg.Header.Get("message-id"), nil
 }
 
 func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {

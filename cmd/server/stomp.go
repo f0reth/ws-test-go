@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -75,7 +76,6 @@ type stompSession struct {
 	writer    *frame.Writer
 	connected bool
 	sub       string
-	lastMsgID int
 }
 
 // f が nil なら heart-beat を送る。
@@ -108,7 +108,7 @@ func (s *stompSession) handle(f *frame.Frame) error {
 			s.sub = ""
 		}
 		return s.sendReceipt(f)
-	case frame.ACK: // 時刻は再送しないので記録しない
+	case frame.ACK, frame.NACK: // 時刻は再送しないので記録しない
 		return s.sendReceipt(f)
 	case frame.DISCONNECT:
 		if err := s.sendReceipt(f); err != nil {
@@ -148,8 +148,7 @@ func (s *stompSession) sendTime(now time.Time) error {
 		return s.write(nil)
 	}
 	body := []byte(now.Format(time.RFC3339))
-	s.lastMsgID++
-	id := strconv.Itoa(s.lastMsgID)
+	id := rand.Text()
 	f := frame.New(frame.MESSAGE,
 		frame.Destination, protocol.TimeTopic,
 		frame.Subscription, s.sub,
