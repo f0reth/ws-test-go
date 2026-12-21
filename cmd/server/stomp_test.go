@@ -150,8 +150,8 @@ func TestStompDisconnectsClientWithoutConnect(t *testing.T) {
 		if _, msg, err := conn.Read(ctx); err == nil {
 			t.Errorf("got message %q, want disconnection", msg)
 		}
-		if got, want := time.Since(start), 10*time.Second; got != want {
-			t.Errorf("disconnected after %v, want %v", got, want)
+		if got := time.Since(start); got != stompConnectTimeout {
+			t.Errorf("disconnected after %v, want %v", got, stompConnectTimeout)
 		}
 	})
 }

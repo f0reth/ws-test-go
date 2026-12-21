@@ -16,27 +16,10 @@ import (
 
 	"ws-test/internal/protocol"
 	"ws-test/internal/reconnect"
+	"ws-test/internal/testserver"
 
 	"github.com/coder/websocket"
 )
-
-func startServer(t *testing.T, handle func(ctx context.Context, n int32, conn *websocket.Conn)) string {
-	t.Helper()
-	var count atomic.Int32
-	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		handle(r.Context(), count.Add(1), conn)
-	}))
-	// 仮想時間でも動かせるよう、クライアントが使う http.DefaultClient をメモリ上のサーバーにつなぐ。
-	original := http.DefaultClient
-	http.DefaultClient = srv.Client()
-	t.Cleanup(func() { http.DefaultClient = original })
-	return srv.URL
-}
 
 func echo(ctx context.Context, conn *websocket.Conn) error {
 	for {
@@ -68,7 +51,7 @@ func runWithTimeout(t *testing.T, ctx context.Context, url string, in io.Reader)
 }
 
 func TestTimeStopsOnOutputError(t *testing.T) {
-	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
 		conn.Write(ctx, websocket.MessageText, []byte("time"))
 		conn.Read(ctx)
 	})
@@ -106,7 +89,7 @@ func TestReadLinesStopsWithUnsentInput(t *testing.T) {
 
 func TestSendsAllLinesAndWaitsForReplies(t *testing.T) {
 	status := make(chan websocket.StatusCode, 1)
-	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
 		status <- websocket.CloseStatus(echo(ctx, conn))
 	})
 
@@ -127,7 +110,7 @@ func TestLimitsLinesWaitingForReplies(t *testing.T) {
 		var received atomic.Int32
 		reply := make(chan struct{})
 		defer close(reply)
-		url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+		url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
 			go func() {
 				for range reply {
 					conn.Write(ctx, websocket.MessageText, []byte("ok"))
@@ -163,7 +146,7 @@ func TestLimitsLinesWaitingForReplies(t *testing.T) {
 func TestReconnectsWhenServerStopsResponding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		connected := make(chan int32, 10)
-		url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
+		url := testserver.StartWebSocket(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
 			connected <- n
 			if n == 1 {
 				<-t.Context().Done() // 受信しないので ping に応答しない
@@ -193,7 +176,7 @@ func TestReconnectsWhenServerStopsResponding(t *testing.T) {
 }
 
 func TestStopsInputAtLineOverSizeLimit(t *testing.T) {
-	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
 		conn.SetReadLimit(-1)
 		for {
 			typ, msg, err := conn.Read(ctx)
@@ -219,7 +202,7 @@ func TestStopsInputAtLineOverSizeLimit(t *testing.T) {
 
 func TestReconnects(t *testing.T) {
 	in, input := io.Pipe()
-	url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
 		if n == 1 {
 			conn.Read(ctx)
 			conn.Close(websocket.StatusGoingAway, "")
@@ -241,7 +224,7 @@ func TestReconnects(t *testing.T) {
 
 func TestDoesNotReconnectAfterInputEnds(t *testing.T) {
 	var conns atomic.Int32
-	url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
 		conns.Store(n)
 		conn.Read(ctx)
 		time.Sleep(100 * time.Millisecond) // クライアントが入力の終わりを検出するのを待つ
@@ -285,7 +268,7 @@ func TestKeepsUnsentInputWhileServerIsDown(t *testing.T) {
 func TestCancelClosesNormally(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	status := make(chan websocket.StatusCode, 1)
-	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+	url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
 		conn.Read(ctx) // クライアントの接続完了を待つ
 		cancel()
 		_, _, err := conn.Read(ctx)

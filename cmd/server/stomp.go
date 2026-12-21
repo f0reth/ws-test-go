@@ -17,11 +17,13 @@ import (
 	"github.com/go-stomp/stomp/v3/frame"
 )
 
+const stompConnectTimeout = 10 * time.Second
+
 var errStompDisconnect = errors.New("client sent DISCONNECT")
 
 func (s *server) stomp(ctx context.Context, conn *websocket.Conn) error {
 	nc := websocket.NetConn(ctx, conn, websocket.MessageText)
-	if err := nc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := nc.SetReadDeadline(time.Now().Add(stompConnectTimeout)); err != nil {
 		return err
 	}
 	session := stompSession{conn: nc, writer: frame.NewWriter(nc)}

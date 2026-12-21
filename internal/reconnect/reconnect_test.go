@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"ws-test/internal/testserver"
 
 	"github.com/coder/websocket"
 )
@@ -16,16 +17,6 @@ var testConfig = Config{
 	DialTimeout: 10 * time.Second,
 	MinBackoff:  time.Second,
 	MaxBackoff:  4 * time.Second,
-}
-
-// 仮想時間で動かせるよう、Run が使う http.DefaultClient をメモリ上のサーバーにつなぐ。
-func startServer(t *testing.T, handler http.HandlerFunc) string {
-	t.Helper()
-	srv := httptest.NewTestServer(t, handler)
-	original := http.DefaultClient
-	http.DefaultClient = srv.Client()
-	t.Cleanup(func() { http.DefaultClient = original })
-	return srv.URL
 }
 
 func accept(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +28,7 @@ func accept(w http.ResponseWriter, r *http.Request) {
 
 func TestBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		url := startServer(t, accept)
+		url := testserver.Start(t, accept)
 		sessions := []struct{ duration, wantBackoff time.Duration }{
 			{0, 1 * time.Second},
 			{0, 2 * time.Second},
@@ -73,7 +64,7 @@ func TestBackoff(t *testing.T) {
 func TestRetriesFailedDials(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		requests := 0
-		url := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		url := testserver.Start(t, func(w http.ResponseWriter, r *http.Request) {
 			requests++
 			switch requests {
 			case 1:
@@ -96,7 +87,7 @@ func TestRetriesFailedDials(t *testing.T) {
 
 func TestCancelStopsWaiting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		url := startServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		url := testserver.Start(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), testConfig.MinBackoff/2)
