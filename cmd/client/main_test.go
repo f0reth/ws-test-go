@@ -18,7 +18,6 @@ import (
 	"github.com/coder/websocket"
 )
 
-// startServer は何番目の接続かを handle に渡すサーバーを起動する。
 func startServer(t *testing.T, handle func(ctx context.Context, n int32, conn *websocket.Conn)) string {
 	t.Helper()
 	var count atomic.Int32
@@ -93,7 +92,7 @@ func TestReconnects(t *testing.T) {
 	url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
 		if n == 1 {
 			conn.Read(ctx)
-			conn.Close(websocket.StatusGoingAway, "") // 返信せずに切断する
+			conn.Close(websocket.StatusGoingAway, "")
 			return
 		}
 		go func() {
@@ -157,7 +156,7 @@ func TestCancelClosesNormally(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	status := make(chan websocket.StatusCode, 1)
 	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
-		conn.Read(ctx) // クライアント側の接続完了を待つ
+		conn.Read(ctx) // クライアントの接続完了を待つ
 		cancel()
 		_, _, err := conn.Read(ctx)
 		status <- websocket.CloseStatus(err)

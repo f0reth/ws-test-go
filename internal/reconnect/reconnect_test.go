@@ -35,7 +35,7 @@ func TestBacksOffWhenConnectionsCloseImmediately(t *testing.T) {
 	if len(connected) != 4 {
 		t.Fatalf("connected %d times, want 4", len(connected))
 	}
-	// 待ち時間の合計は、延長されれば 0.7 秒、されなければ 0.3 秒。
+	// 待ち時間は、延長されれば計 0.7 秒、されなければ計 0.3 秒。
 	if got := connected[3].Sub(connected[0]); got < 600*time.Millisecond {
 		t.Errorf("reconnected 3 times in %v", got)
 	}

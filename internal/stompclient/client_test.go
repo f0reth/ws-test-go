@@ -20,7 +20,6 @@ import (
 
 const testDestination = "/topic/test"
 
-// startServer は何番目の接続かを handle に渡すサーバーを起動する。
 func startServer(t *testing.T, handle func(ctx context.Context, n int32, ws *websocket.Conn)) string {
 	t.Helper()
 	var count atomic.Int32
@@ -36,7 +35,6 @@ func startServer(t *testing.T, handle func(ctx context.Context, n int32, ws *web
 	return srv.URL
 }
 
-// serve は購読を受け付け、0 から順に count 件のメッセージを送る。
 func serve(ctx context.Context, ws *websocket.Conn, count int) *frame.Reader {
 	nc := websocket.NetConn(ctx, ws, websocket.MessageText)
 	r, w := frame.NewReader(nc), frame.NewWriter(nc)
@@ -58,7 +56,6 @@ func serve(ctx context.Context, ws *websocket.Conn, count int) *frame.Reader {
 	return r
 }
 
-// waitDisconnect はクライアントが切断するまで、届いた ack などを読み捨てる。
 func waitDisconnect(r *frame.Reader) {
 	for {
 		if f, err := r.Read(); err != nil || f != nil && f.Command == frame.DISCONNECT {
@@ -86,7 +83,6 @@ func testConfig() Config {
 	return cfg
 }
 
-// start はクライアントを起動し、終了すると閉じられる channel を返す。
 func start(t *testing.T, ctx context.Context, url string, cfg Config, handle func(*stomp.Message) error) <-chan struct{} {
 	t.Helper()
 	client, err := New(url, testDestination, handle, cfg)
@@ -133,7 +129,7 @@ func TestProcessesConcurrentlyUpToLimit(t *testing.T) {
 func TestReconnectsWithoutInterruptingProcessing(t *testing.T) {
 	cfg := testConfig()
 	url := startServer(t, func(ctx context.Context, n int32, ws *websocket.Conn) {
-		r := serve(ctx, ws, int(n)) // 1回目は "0"、2回目は "0" と "1"
+		r := serve(ctx, ws, int(n))
 		if n == 1 {
 			ws.Close(websocket.StatusGoingAway, "")
 			return
@@ -162,7 +158,6 @@ func TestReconnectsWithoutInterruptingProcessing(t *testing.T) {
 	wait(t, done)
 }
 
-// 処理が詰まってキューが溢れていても、切断を検知して再接続する。
 func TestReconnectsWhileQueueIsFull(t *testing.T) {
 	cfg := testConfig()
 	reconnected := make(chan struct{})
@@ -189,12 +184,11 @@ func TestReconnectsWhileQueueIsFull(t *testing.T) {
 	cancel()
 	close(release)
 	wait(t, done)
-	if got := processed.Load(); int(got) != cfg.Concurrency { // 処理待ちのものは破棄する
+	if got := processed.Load(); int(got) != cfg.Concurrency {
 		t.Errorf("processed %d messages, want %d", got, cfg.Concurrency)
 	}
 }
 
-// 一度に届いても、同時処理数と処理待ちの上限の合計までは受け付け、超えた分だけを破棄する。
 func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 	for _, queueSize := range []int{0, 1, 10} {
 		t.Run(strconv.Itoa(queueSize), func(t *testing.T) {
@@ -240,7 +234,6 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 	}
 }
 
-// 処理が終わったメッセージにだけ、終わった順に ack を返す。
 func TestAcksAfterProcessing(t *testing.T) {
 	acks := make(chan string, 2)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
@@ -276,7 +269,6 @@ func TestAcksAfterProcessing(t *testing.T) {
 	wait(t, done)
 }
 
-// 処理がエラーになったメッセージには ack を返さず、次のメッセージの処理を続ける。
 func TestDoesNotAckFailedMessages(t *testing.T) {
 	acks := make(chan string, 2)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
@@ -293,7 +285,7 @@ func TestDoesNotAckFailedMessages(t *testing.T) {
 	defer cancel()
 
 	cfg := testConfig()
-	cfg.Concurrency = 1 // 届いた順に1件ずつ処理させる
+	cfg.Concurrency = 1 // 届いた順に処理させる
 	done := start(t, ctx, url, cfg, func(msg *stomp.Message) error {
 		if string(msg.Body) == "0" {
 			return errors.New("failed")
@@ -309,7 +301,6 @@ func TestDoesNotAckFailedMessages(t *testing.T) {
 
 func bodyKey(msg *stomp.Message) (string, error) { return string(msg.Body), nil }
 
-// 処理中に接続が切れて同じメッセージが再び届いたら、処理は1回だけにし、新しい接続で ack を返す。
 func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	redelivered, acks := make(chan struct{}), make(chan string, 1)
 	url := startServer(t, func(ctx context.Context, n int32, ws *websocket.Conn) {
@@ -353,7 +344,6 @@ func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	}
 }
 
-// 処理中のものがキャンセル後に失敗しても、終わるのを待っていた重複メッセージの処理は始めない。
 func TestDoesNotRetryDuplicatesAfterCancel(t *testing.T) {
 	cfg := testConfig()
 	cfg.DedupKey = func(*stomp.Message) (string, error) { return "same", nil }
@@ -379,7 +369,6 @@ func TestDoesNotRetryDuplicatesAfterCancel(t *testing.T) {
 	}
 }
 
-// 一意な値を取り出せないメッセージは処理せず、ack も返さない。
 func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
 	acks := make(chan string, 3)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
@@ -396,7 +385,7 @@ func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
 	defer cancel()
 
 	cfg := testConfig()
-	cfg.Concurrency = 1 // 届いた順に1件ずつ処理させる
+	cfg.Concurrency = 1 // 届いた順に処理させる
 	cfg.DedupKey = func(msg *stomp.Message) (string, error) {
 		switch string(msg.Body) {
 		case "0":
@@ -421,12 +410,11 @@ func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
 	wait(t, done)
 }
 
-// キャンセルされても、処理中のメッセージの ack を返してから切断する。
 func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 	cfg := testConfig()
 	commands := make(chan string, 100)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		// 処理待ちのメッセージが溜まっていても切断できることを確認するため、多めに送る。
+		// 処理待ちが溜まっていても切断できることを確認するため、多めに送る。
 		r := serve(ctx, ws, 100)
 		for {
 			f, err := r.Read()
@@ -540,7 +528,7 @@ func TestNewValidates(t *testing.T) {
 	}
 	for name, tt := range map[string]struct {
 		change func(*Config)
-		want   []string // エラーに含まれる項目。空なら正しい設定
+		want   []string
 	}{
 		"default":           {func(*Config) {}, nil},
 		"zero allowed":      {func(c *Config) { c.QueueSize, c.HeartBeatInterval, c.ReadTimeout = 0, 0, 0 }, nil},

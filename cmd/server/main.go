@@ -20,8 +20,8 @@ import (
 
 const (
 	addr            = "localhost:8080"
-	writeTimeout    = 10 * time.Second // 1件の送信の上限。クライアントが受信を止めた場合に切断する
-	shutdownTimeout = 30 * time.Second // 処理中のメッセージと切断を待つ上限
+	writeTimeout    = 10 * time.Second // 超えると接続が切れる
+	shutdownTimeout = 30 * time.Second
 )
 
 var (
@@ -31,7 +31,7 @@ var (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	context.AfterFunc(ctx, stop) // 2回目のシグナルでは即座に終了させる
+	context.AfterFunc(ctx, stop) // 2回目のシグナルで即終了させる
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -44,13 +44,11 @@ func main() {
 	log.Print("shutdown complete")
 }
 
-// process は受信データを処理して返信を作る。時間のかかる処理はここに書く。
-// 接続が切れると ctx がキャンセルされる。
+// 時間のかかる処理はここに書く。
 func process(ctx context.Context, msg []byte) []byte {
 	return msg
 }
 
-// run は ctx がキャンセルされるまで待ち受け、全接続の終了を待ってから戻る。
 func run(ctx context.Context, ln net.Listener, process func(context.Context, []byte) []byte) error {
 	s := &server{process: process, shutdown: ctx.Done()}
 	mux := http.NewServeMux()
@@ -74,7 +72,7 @@ func run(ctx context.Context, ln net.Listener, process func(context.Context, []b
 		return fmt.Errorf("shutdown: %w", err)
 	}
 
-	// Shutdown は WebSocket 接続の終了を待たないので、ここで待つ。
+	// Shutdown は WebSocket 接続の終了を待たない。
 	done := make(chan struct{})
 	go func() {
 		s.conns.Wait()
@@ -94,7 +92,6 @@ type server struct {
 	conns    sync.WaitGroup
 }
 
-// serve は接続の確立と後始末を行い、通信内容は stream に任せる。
 func (s *server) serve(stream func(context.Context, *websocket.Conn) error, subprotocols ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.conns.Add(1)
@@ -113,13 +110,12 @@ func (s *server) serve(stream func(context.Context, *websocket.Conn) error, subp
 	}
 }
 
-// closeForShutdown は正常に切断する。Read の ctx がキャンセルされると接続が即座に切れるため、その前に呼ぶ。
+// Read の ctx がキャンセルされると接続が即座に切れるため、その前に呼ぶ。
 func closeForShutdown(conn *websocket.Conn) error {
 	conn.Close(websocket.StatusGoingAway, errShutdown.Error())
 	return errShutdown
 }
 
-// send は1件送信する。writeTimeout を過ぎると接続は切れる。
 func send(ctx context.Context, conn *websocket.Conn, msg message) error {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
@@ -131,30 +127,29 @@ type message struct {
 	data []byte
 }
 
-// echo は双方向通信で、受信したメッセージを並列に処理して返信する。
-// 同時処理数の上限を超えて受信したら切断する。受信を止めて待つと、その間の切断を検知できないため。
+// 上限を超えたら、待たずに切断する。受信を止めると切断を検知できないため。
 func (s *server) echo(ctx context.Context, conn *websocket.Conn) error {
 	conn.SetReadLimit(protocol.MaxEchoBytes)
 
 	ctx, cancel := context.WithCancel(ctx)
 	inbox := make(chan message)
-	replies := make(chan message, protocol.MaxEchoInFlight) // 容量が protocol.MaxEchoInFlight なので、処理側はブロックしない
+	replies := make(chan message, protocol.MaxEchoInFlight)
 	readErr := make(chan error, 1)
 	go func() { readErr <- receive(ctx, conn, inbox) }()
 
-	running := 0 // 処理中の数
+	running := 0
 	defer func() {
-		cancel() // 返信先がないので処理を中断する
+		cancel()
 		for range running {
 			<-replies
 		}
 	}()
 
 	stopping := false
-	shutdown, input := s.shutdown, inbox // 終了処理に入ったら nil にして、以降は選ばれないようにする
+	shutdown, input := s.shutdown, inbox
 	for !stopping || running > 0 {
 		select {
-		case <-shutdown: // 新しい処理は始めず、処理中のものに返信してから切断する
+		case <-shutdown:
 			stopping = true
 			shutdown, input = nil, nil
 		case err := <-readErr:
@@ -167,7 +162,7 @@ func (s *server) echo(ctx context.Context, conn *websocket.Conn) error {
 			running++
 			go func() { replies <- message{msg.typ, s.process(ctx, msg.data)} }()
 		case reply := <-replies:
-			running-- // 返信を受け取ったクライアントがすぐ次を送っても上限を超えないよう、送信前に減らす
+			running-- // 返信直後に次が届いても上限を超えないよう、送信前に減らす
 			if err := send(ctx, conn, reply); err != nil {
 				return err
 			}
@@ -190,9 +185,8 @@ func receive(ctx context.Context, conn *websocket.Conn, inbox chan<- message) er
 	}
 }
 
-// sendTime はサーバーからのみ送信し、1秒ごとに現在時刻を送る。
 func (s *server) sendTime(ctx context.Context, conn *websocket.Conn) error {
-	// クライアントの切断で ctx がキャンセルされる。データを受信した場合は接続を閉じる。
+	// 切断されると ctx がキャンセルされ、データを受信すると接続が閉じる。
 	ctx = conn.CloseRead(ctx)
 
 	ticker := time.NewTicker(time.Second)

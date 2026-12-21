@@ -66,7 +66,7 @@ func TestStompAcceptsAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 { // ack を返しても切断されず、次のメッセージが届く
+	for range 2 {
 		msg := wait(t, sub.C)
 		if msg.Err != nil {
 			t.Fatal(msg.Err)

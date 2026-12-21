@@ -17,7 +17,7 @@ import (
 type testServer struct {
 	url      string
 	shutdown context.CancelFunc
-	done     chan error // run の戻り値
+	done     chan error
 }
 
 func start(t *testing.T, process func(context.Context, []byte) []byte) testServer {
@@ -61,7 +61,6 @@ func read(t *testing.T, ctx context.Context, conn *websocket.Conn) string {
 	return string(msg)
 }
 
-// wantClose は切断されるまで読み、そのステータスを確認する。
 func wantClose(t *testing.T, ctx context.Context, conn *websocket.Conn, want websocket.StatusCode) {
 	t.Helper()
 	for {
@@ -129,7 +128,6 @@ func TestAcceptsMessagesUpToSizeLimit(t *testing.T) {
 	wantClose(t, ctx, conn, websocket.StatusMessageTooBig)
 }
 
-// 返信を受け取ってすぐ次を送る限り、上限まで使い続けても切断されない。
 func TestAcceptsMessagesUpToConcurrencyLimit(t *testing.T) {
 	ctx, conn := dial(t, start(t, process).url+"/echo")
 	for range protocol.MaxEchoInFlight {
@@ -229,7 +227,7 @@ func TestTimeRejectsClientMessage(t *testing.T) {
 	wantClose(t, ctx, conn, websocket.StatusPolicyViolation)
 }
 
-// pipeListener は net.Pipe で接続する。バッファがないので、相手が受信しない限り送信はブロックする。
+// net.Pipe はバッファがなく、相手が受信しない限り送信がブロックする。
 type pipeListener struct {
 	conns  chan net.Conn
 	closed chan struct{}

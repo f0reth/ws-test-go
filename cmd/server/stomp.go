@@ -18,8 +18,6 @@ import (
 
 var errStompDisconnect = errors.New("client sent DISCONNECT")
 
-// stomp は STOMP 1.2 で、/topic/time の購読者に1秒ごとに現在時刻を配信する。
-// クライアントからのデータ送信（SEND）は受け付けない。
 func (s *server) stomp(ctx context.Context, conn *websocket.Conn) error {
 	nc := websocket.NetConn(ctx, conn, websocket.MessageText)
 	session := stompSession{conn: nc, writer: frame.NewWriter(nc)}
@@ -76,11 +74,11 @@ type stompSession struct {
 	conn      net.Conn
 	writer    *frame.Writer
 	connected bool
-	sub       string // 購読 ID。1接続につき1つで、空なら未購読
+	sub       string
 	lastMsgID int
 }
 
-// write は1フレーム送信する。writeTimeout を過ぎると接続は切れる。f が nil なら heart-beat を送る。
+// f が nil なら heart-beat を送る。
 func (s *stompSession) write(f *frame.Frame) error {
 	s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return s.writer.Write(f)
@@ -110,7 +108,7 @@ func (s *stompSession) handle(f *frame.Frame) error {
 			s.sub = ""
 		}
 		return s.sendReceipt(f)
-	case frame.ACK: // 時刻は再送しないので、受け取るだけで記録しない
+	case frame.ACK: // 時刻は再送しないので記録しない
 		return s.sendReceipt(f)
 	case frame.DISCONNECT:
 		if err := s.sendReceipt(f); err != nil {
@@ -130,7 +128,7 @@ func (s *stompSession) connect(f *frame.Frame) error {
 		return errors.New("only STOMP 1.2 is supported")
 	}
 	s.connected = true
-	// sendTime が1秒ごとに必ず何かを送る。クライアントには10秒ごとの heart-beat を求める。
+	// 送信は sendTime の1秒間隔。クライアントには10秒間隔を求める。
 	return s.write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,10000"))
 }
 
@@ -142,7 +140,6 @@ func (s *stompSession) sendReceipt(f *frame.Frame) error {
 	return s.write(frame.New(frame.RECEIPT, frame.ReceiptId, id))
 }
 
-// sendTime は購読者に時刻を送る。購読がなければ代わりに heart-beat を送る。
 func (s *stompSession) sendTime(now time.Time) error {
 	if !s.connected {
 		return nil

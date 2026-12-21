@@ -41,7 +41,6 @@ func TestDedupWaitsForRunningKey(t *testing.T) {
 	}
 }
 
-// 処理に成功したキーは ttl が経つと忘れる。処理中のキーは、どれだけ時間がかかっても忘れない。
 func TestDedupForgetsSucceededKeyAfterTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDedup(time.Minute)

@@ -22,14 +22,13 @@ import (
 const (
 	serverURL = "ws://localhost:8080"
 
-	// 応答のない接続を検出するための ping。
 	pingInterval = 10 * time.Second
 	pingTimeout  = 10 * time.Second
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	context.AfterFunc(ctx, stop) // 2回目のシグナルでは即座に終了させる
+	context.AfterFunc(ctx, stop) // 2回目のシグナルで即終了させる
 
 	var mode string
 	if len(os.Args) == 2 {
@@ -53,22 +52,19 @@ func main() {
 	}
 }
 
-// process は STOMP で受信したデータを処理する。時間のかかる処理はここに書く。
-// 切断や終了の操作があっても中断されず、最後まで実行される。エラーを返すと ack を返さない。
+// 時間のかかる処理はここに書く。
 func process(msg *stomp.Message) error {
 	_, err := fmt.Printf("%s\n", msg.Body)
 	return err
 }
 
-// dedupKey は STOMP で受信したデータから一意な値を取り出す。同じ値のデータは一度しか処理しない。
 func dedupKey(msg *stomp.Message) (string, error) {
-	return string(msg.Body), nil // 時刻は1秒ごとに変わるので、そのまま使う
+	return string(msg.Body), nil // 時刻は1秒ごとに変わるので一意
 }
 
-// runEcho は ctx がキャンセルされるか、in をすべて送って返信を受け取るまで通信する。
 func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 	lines := make(chan string)
-	// 未送信の行がなくなったら再接続をやめる。通信中なら返信を待つため、communicate には ctx を渡す。
+	// 未送信の行がなくなったら再接続をやめる。返信は待つため、communicate には ctx を渡す。
 	inputCtx, endInput := context.WithCancel(ctx)
 	go func() {
 		defer close(lines)
@@ -82,14 +78,12 @@ func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 	})
 }
 
-// runTime は ctx がキャンセルされるまで受信する。
 func runTime(ctx context.Context, url string, out io.Writer) {
 	reconnect.Run(ctx, url, reconnect.DefaultConfig(), func(conn *websocket.Conn) error {
-		return communicate(ctx, conn, nil, out) // lines が nil なので何も送信しない
+		return communicate(ctx, conn, nil, out)
 	})
 }
 
-// readLines は入力を1行ずつ lines に送る。protocol.MaxEchoBytes を超える行があれば、そこで入力を終える。
 func readLines(r io.Reader, lines chan<- string) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(nil, protocol.MaxEchoBytes+len("\r\n")) // 改行もバッファに入る
@@ -103,13 +97,11 @@ func readLines(r io.Reader, lines chan<- string) error {
 	return scanner.Err()
 }
 
-// communicate は lines を送信し、受信したメッセージを out に書く。
-// 再接続が必要ならエラーを返す。返信待ちのメッセージは再送しない。
 func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string, out io.Writer) error {
 	defer conn.CloseNow()
 	conn.SetReadLimit(protocol.MaxEchoBytes)
 
-	// 通信中に ctx がキャンセルされると正常に切断できないので、通信には別の Context を使う。
+	// ctx を使うと、キャンセル時に正常に切断できない。
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
@@ -120,7 +112,7 @@ func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string,
 	go func() { errs <- receive(connCtx, conn, inbox) }()
 	go func() { errs <- heartbeat(connCtx, conn) }()
 
-	pending := 0 // 返信待ちの数
+	pending := 0
 	eof := false
 	for !eof || pending > 0 {
 		input := lines
@@ -142,7 +134,7 @@ func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string,
 				continue
 			}
 			pending++
-			outbox <- line // 容量が protocol.MaxEchoInFlight なのでブロックしない
+			outbox <- line
 		case msg := <-inbox:
 			fmt.Fprintf(out, "%s\n", msg)
 			if pending > 0 {
