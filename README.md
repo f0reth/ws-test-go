@@ -16,10 +16,21 @@ go run ./cmd/client stomp # STOMP で時刻を受信して処理し続ける（C
 go test ./...
 ```
 
-受信データの処理は、`/echo` は `cmd/server/main.go`、`/stomp` は `cmd/client/stomp.go` の `process` に書く。
+受信データの処理は、`/echo` は `cmd/server/main.go`、`/stomp` は `cmd/client/main.go` の `process` に書く。
+
+STOMP クライアントは `internal/stompclient` にあり、接続先・購読先・処理を渡して使う。
+
+```go
+cfg := stompclient.DefaultConfig()
+cfg.Concurrency = 16 // 変更したい項目だけ上書きする
+client := stompclient.New("ws://localhost:8080/stomp", "/topic/time", func(msg *stomp.Message) {
+	fmt.Printf("%s\n", msg.Body)
+}, cfg)
+client.Run(ctx) // ctx がキャンセルされるまで受信する
+```
 
 - サーバーは Ctrl+C を受けると、処理中のメッセージに返信してから切断する（最大30秒。もう一度 Ctrl+C で即終了）。
 - サーバーは、クライアントが受信を止めて1件の送信に10秒以上かかると切断する。
-- クライアントは切断されると0.25〜30秒の間隔（失敗するたびに延長し、接続が30秒以上続いたら戻す）で再接続する。返信待ちだったメッセージは再送しない。
+- クライアントは切断されると0.5〜30秒の間隔（失敗するたびに延長し、接続が30秒以上続いたら戻す）で再接続する。返信待ちだったメッセージは再送しない。
 - `echo` は入力が終わると、未送信の行がなければ再接続せずに終了する。64 KiB を超える行があれば、そこで入力を終える。
 - STOMP クライアントは切断されても受信済みデータの処理を続け、Ctrl+C では処理中のものの完了を待って終了する（処理待ちのものは破棄。もう一度 Ctrl+C で即終了）。切断中に配信されたデータは受け取れない。

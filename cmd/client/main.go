@@ -6,24 +6,21 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand/v2"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"ws-test/internal/protocol"
+	"ws-test/internal/reconnect"
+	"ws-test/internal/stompclient"
 
 	"github.com/coder/websocket"
+	"github.com/go-stomp/stomp/v3"
 )
 
 const (
-	serverURL   = "ws://localhost:8080"
-	dialTimeout = 10 * time.Second
-
-	// 再接続の待ち時間。失敗するたびに倍にし、接続が maxBackoff 以上続いたら最小値に戻す。
-	minBackoff = 500 * time.Millisecond
-	maxBackoff = 30 * time.Second
+	serverURL = "ws://localhost:8080"
 
 	// 応答のない接続を検出するための ping。
 	pingInterval = 10 * time.Second
@@ -44,10 +41,16 @@ func main() {
 	case "time":
 		runTime(ctx, serverURL+"/time", os.Stdout)
 	case "stomp":
-		runStomp(ctx, serverURL+"/stomp", process)
+		stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, stompclient.DefaultConfig()).Run(ctx)
 	default:
 		log.Fatal("usage: client echo|time|stomp")
 	}
+}
+
+// process は STOMP で受信したデータを処理する。時間のかかる処理はここに書く。
+// 切断や終了の操作があっても中断されず、最後まで実行される。
+func process(msg *stomp.Message) {
+	fmt.Printf("%s\n", msg.Body)
 }
 
 // runEcho は ctx がキャンセルされるか、in をすべて送って返信を受け取るまで通信する。
@@ -62,14 +65,14 @@ func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 			log.Printf("read input: %v", err)
 		}
 	}()
-	run(inputCtx, url, func(conn *websocket.Conn) error {
+	reconnect.Run(inputCtx, url, reconnect.DefaultConfig(), func(conn *websocket.Conn) error {
 		return communicate(ctx, conn, lines, out)
 	})
 }
 
 // runTime は ctx がキャンセルされるまで受信する。
 func runTime(ctx context.Context, url string, out io.Writer) {
-	run(ctx, url, func(conn *websocket.Conn) error {
+	reconnect.Run(ctx, url, reconnect.DefaultConfig(), func(conn *websocket.Conn) error {
 		return communicate(ctx, conn, nil, out) // lines が nil なので何も送信しない
 	})
 }
@@ -86,47 +89,6 @@ func readLines(r io.Reader, lines chan<- string) error {
 		lines <- line
 	}
 	return scanner.Err()
-}
-
-// run は接続して session を実行する。session がエラーを返したら、ctx がキャンセルされるまで再接続を繰り返す。
-func run(ctx context.Context, url string, session func(*websocket.Conn) error, subprotocols ...string) {
-	backoff := minBackoff
-	for {
-		conn, err := dial(ctx, url, subprotocols)
-		if err == nil {
-			log.Print("connected")
-			start := time.Now()
-			err = session(conn)
-			if err == nil {
-				return
-			}
-			// 接続直後の失敗が続く場合にも待ち時間を延ばすため、接続できただけでは戻さない。
-			if time.Since(start) >= maxBackoff {
-				backoff = minBackoff
-			}
-		}
-		if ctx.Err() != nil {
-			log.Print(err)
-			return
-		}
-
-		// 多数のクライアントが同時に再接続しないよう、待ち時間をばらつかせる。
-		delay := backoff/2 + rand.N(backoff/2)
-		backoff = min(backoff*2, maxBackoff)
-		log.Printf("%v; reconnecting in %v", err, delay.Round(time.Millisecond))
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func dial(ctx context.Context, url string, subprotocols []string) (*websocket.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{Subprotocols: subprotocols})
-	return conn, err
 }
 
 // communicate は lines を送信し、受信したメッセージを out に書く。

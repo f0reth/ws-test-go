@@ -88,26 +88,6 @@ func TestSendsLinesUpToSizeLimit(t *testing.T) {
 	}
 }
 
-func TestBacksOffWhenConnectionsCloseImmediately(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	var first, last time.Time
-	url := startServer(t, func(_ context.Context, n int32, conn *websocket.Conn) {
-		switch n {
-		case 1:
-			first = time.Now()
-		case 4:
-			last = time.Now()
-			cancel()
-		}
-	})
-	in, _ := io.Pipe() // 入力が終わらないようにする
-	runWithTimeout(t, ctx, url, in)
-	// 待ち時間の合計は、延長されれば 1.75〜3.5 秒、されなければ 0.75〜1.5 秒。
-	if got := last.Sub(first); got < 1700*time.Millisecond {
-		t.Errorf("reconnected 3 times in %v", got)
-	}
-}
-
 func TestReconnects(t *testing.T) {
 	in, input := io.Pipe()
 	url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
