@@ -52,9 +52,10 @@ func main() {
 }
 
 // process は STOMP で受信したデータを処理する。時間のかかる処理はここに書く。
-// 切断や終了の操作があっても中断されず、最後まで実行される。
-func process(msg *stomp.Message) {
-	fmt.Printf("%s\n", msg.Body)
+// 切断や終了の操作があっても中断されず、最後まで実行される。エラーを返すと ack を返さない。
+func process(msg *stomp.Message) error {
+	_, err := fmt.Printf("%s\n", msg.Body)
+	return err
 }
 
 // runEcho は ctx がキャンセルされるか、in をすべて送って返信を受け取るまで通信する。

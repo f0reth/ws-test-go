@@ -1,5 +1,5 @@
 // Package stompclient は、WebSocket 上の STOMP 1.2 で1つの宛先を購読し、
-// 受信したメッセージを並列に処理するクライアントを提供する。処理が終わったメッセージには ack を返す。
+// 受信したメッセージを並列に処理するクライアントを提供する。処理に成功したメッセージには ack を返す。
 // 切断されると自動で再接続する。
 //
 //	cfg := stompclient.DefaultConfig()
@@ -85,14 +85,15 @@ func (c Config) Validate() error {
 type Client struct {
 	url         string
 	destination string
-	handle      func(*stomp.Message)
+	handle      func(*stomp.Message) error
 	cfg         Config
 }
 
 // New は url に接続して destination を購読するクライアントを作る。接続は Run で始まる。
 // cfg に不正な値があればエラーを返す。
 // handle は最大 cfg.Concurrency 件が同時に呼ばれ、切断や終了の操作があっても中断されない。
-func New(url, destination string, handle func(*stomp.Message), cfg Config) (*Client, error) {
+// handle がエラーを返したら、ログに出して ack を返さない。
+func New(url, destination string, handle func(*stomp.Message) error, cfg Config) (*Client, error) {
 	if handle == nil {
 		return nil, errors.New("stompclient: handle is nil")
 	}
@@ -120,7 +121,7 @@ func (c *Client) Run(ctx context.Context) {
 	<-done
 }
 
-// dispatch は queue のメッセージ1件ごとに goroutine を起動し、処理して ack を返す。
+// dispatch は queue のメッセージ1件ごとに goroutine を起動し、処理に成功したら ack を返す。
 // ctx がキャンセルされたら新しい処理は始めず、処理中のものの完了を待ってから戻る。同時に動く goroutine は cfg.Concurrency 個まで。
 func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, accepted <-chan struct{}) {
 	var tasks sync.WaitGroup
@@ -137,9 +138,10 @@ func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, acce
 			return
 		}
 		tasks.Go(func() {
-			c.handle(msg)
-			// 受信した接続が切れていれば失敗する。別の接続では ack を返せない。
-			if err := msg.Conn.Ack(msg); err != nil {
+			if err := c.handle(msg); err != nil {
+				log.Printf("handle: %v", err)
+			} else if err := msg.Conn.Ack(msg); err != nil {
+				// 受信した接続が切れていれば失敗する。別の接続では ack を返せない。
 				log.Printf("ack: %v", err)
 			}
 			<-accepted
