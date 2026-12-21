@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -26,6 +28,11 @@ func start(t *testing.T, process func(context.Context, []byte) []byte) testServe
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startOn(t, ln, process)
+}
+
+func startOn(t *testing.T, ln net.Listener, process func(context.Context, []byte) []byte) testServer {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
@@ -88,10 +95,19 @@ func wait[T any](t *testing.T, ch <-chan T) T {
 
 func TestEcho(t *testing.T) {
 	ctx, conn := dial(t, start(t, process).url+"/echo")
-	for _, want := range []string{"hello", "こんにちは"} {
-		write(t, ctx, conn, want)
-		if got := read(t, ctx, conn); got != want {
-			t.Errorf("got %q, want %q", got, want)
+	for _, want := range []message{
+		{websocket.MessageText, []byte("こんにちは")},
+		{websocket.MessageBinary, []byte{0xff, 0x00}},
+	} {
+		if err := conn.Write(ctx, want.typ, want.data); err != nil {
+			t.Fatal(err)
+		}
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typ != want.typ || !bytes.Equal(data, want.data) {
+			t.Errorf("got %v %q, want %v %q", typ, data, want.typ, want.data)
 		}
 	}
 }
@@ -206,19 +222,70 @@ func TestShutdownFinishesProcessing(t *testing.T) {
 	}
 }
 
+func TestShutdownWaitsForProcessingAfterDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		srv, dial := startPipe(t, func(_ context.Context, msg []byte) []byte {
+			<-release
+			return msg
+		})
+		ctx, conn := dial("/echo")
+		write(t, ctx, conn, "x")
+		synctest.Wait()
+		conn.CloseNow()
+		srv.shutdown()
+		time.Sleep(time.Second)
+		select {
+		case err := <-srv.done:
+			t.Errorf("stopped while processing: %v", err)
+			close(release)
+		default:
+			close(release)
+			if err := <-srv.done; err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
+func TestShutdownTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		srv, dial := startPipe(t, func(_ context.Context, msg []byte) []byte {
+			<-release
+			return msg
+		})
+		ctx, conn := dial("/echo")
+		write(t, ctx, conn, "x")
+		synctest.Wait()
+		srv.shutdown()
+		start := time.Now()
+		if err := <-srv.done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+		}
+		if got := time.Since(start); got != shutdownTimeout {
+			t.Errorf("stopped after %v, want %v", got, shutdownTimeout)
+		}
+	})
+}
+
 func TestTime(t *testing.T) {
-	srv := start(t, process)
-	ctx, conn := dial(t, srv.url+"/time")
-	for range 2 {
-		if _, err := time.Parse(time.RFC3339, read(t, ctx, conn)); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		srv, dial := startPipe(t, process)
+		ctx, conn := dial("/time")
+		for range 3 {
+			want := time.Now().Add(time.Second)
+			if got := read(t, ctx, conn); got != want.Format(time.RFC3339) || !time.Now().Equal(want) {
+				t.Errorf("got %q at %v, want at %v", got, time.Now(), want)
+			}
+		}
+		srv.shutdown()
+		wantClose(t, ctx, conn, websocket.StatusGoingAway)
+		if err := <-srv.done; err != nil {
 			t.Error(err)
 		}
-	}
-	srv.shutdown()
-	wantClose(t, ctx, conn, websocket.StatusGoingAway)
-	if err := wait(t, srv.done); err != nil {
-		t.Error(err)
-	}
+	})
 }
 
 func TestTimeRejectsClientMessage(t *testing.T) {
@@ -249,6 +316,28 @@ func (l pipeListener) Close() error {
 
 func (l pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
 
+// synctest の中で呼ぶ。
+func startPipe(t *testing.T, process func(context.Context, []byte) []byte) (testServer, func(path string) (context.Context, *websocket.Conn)) {
+	t.Helper()
+	ln := pipeListener{make(chan net.Conn), make(chan struct{})}
+	srv := startOn(t, ln, process)
+	client := &http.Client{Transport: &http.Transport{DialContext: ln.dial}}
+	return srv, func(path string) (context.Context, *websocket.Conn) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		t.Cleanup(cancel)
+		conn, _, err := websocket.Dial(ctx, srv.url+path, &websocket.DialOptions{
+			HTTPClient:   client,
+			Subprotocols: []string{protocol.STOMPSubprotocol},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.CloseNow() })
+		return ctx, conn
+	}
+}
+
 func (l pipeListener) dial(context.Context, string, string) (net.Conn, error) {
 	client, server := net.Pipe()
 	l.conns <- server
@@ -259,31 +348,22 @@ func TestDisconnectsClientThatStopsReading(t *testing.T) {
 	for path, msg := range map[string]string{
 		"/echo":  "x",
 		"/time":  "",
-		"/stomp": "CONNECT\naccept-version:1.2\n\n\x00",
+		"/stomp": stompConnect,
 	} {
 		t.Run(path, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, shutdown := context.WithCancel(t.Context())
-				ln := pipeListener{make(chan net.Conn), make(chan struct{})}
-				done := make(chan error, 1)
-				go func() { done <- run(ctx, ln, process) }()
-
-				client := &http.Client{Transport: &http.Transport{DialContext: ln.dial}}
-				conn, _, err := websocket.Dial(ctx, "ws://pipe"+path, &websocket.DialOptions{HTTPClient: client})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer conn.CloseNow()
+				srv, dial := startPipe(t, process)
+				ctx, conn := dial(path)
 				if msg != "" {
 					write(t, ctx, conn, msg)
 				}
 
 				time.Sleep(writeTimeout + 2*time.Second) // /time は1秒後に送信を始める
-				if _, got, err := conn.Read(t.Context()); err == nil {
+				if _, got, err := conn.Read(ctx); err == nil {
 					t.Errorf("got message %q, want disconnection", got)
 				}
-				shutdown()
-				if err := <-done; err != nil {
+				srv.shutdown()
+				if err := <-srv.done; err != nil {
 					t.Error(err)
 				}
 			})

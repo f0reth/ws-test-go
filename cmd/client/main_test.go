@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ws-test/internal/protocol"
+	"ws-test/internal/reconnect"
 
 	"github.com/coder/websocket"
 )
@@ -21,7 +23,7 @@ import (
 func startServer(t *testing.T, handle func(ctx context.Context, n int32, conn *websocket.Conn)) string {
 	t.Helper()
 	var count atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -29,15 +31,21 @@ func startServer(t *testing.T, handle func(ctx context.Context, n int32, conn *w
 		defer conn.CloseNow()
 		handle(r.Context(), count.Add(1), conn)
 	}))
-	t.Cleanup(srv.Close)
+	// 仮想時間でも動かせるよう、クライアントが使う http.DefaultClient をメモリ上のサーバーにつなぐ。
+	original := http.DefaultClient
+	http.DefaultClient = srv.Client()
+	t.Cleanup(func() { http.DefaultClient = original })
 	return srv.URL
 }
 
-func echo(ctx context.Context, conn *websocket.Conn) {
+func echo(ctx context.Context, conn *websocket.Conn) error {
 	for {
 		typ, msg, err := conn.Read(ctx)
-		if err != nil || conn.Write(ctx, typ, msg) != nil {
-			return
+		if err != nil {
+			return err
+		}
+		if err := conn.Write(ctx, typ, msg); err != nil {
+			return err
 		}
 	}
 }
@@ -97,7 +105,10 @@ func TestReadLinesStopsWithUnsentInput(t *testing.T) {
 }
 
 func TestSendsAllLinesAndWaitsForReplies(t *testing.T) {
-	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) { echo(ctx, conn) })
+	status := make(chan websocket.StatusCode, 1)
+	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+		status <- websocket.CloseStatus(echo(ctx, conn))
+	})
 
 	var input strings.Builder
 	for i := range 1000 {
@@ -106,20 +117,102 @@ func TestSendsAllLinesAndWaitsForReplies(t *testing.T) {
 	if got := runWithTimeout(t, t.Context(), url, strings.NewReader(input.String())); got != input.String() {
 		t.Errorf("got %d bytes, want %d bytes", len(got), input.Len())
 	}
+	if got := <-status; got != websocket.StatusNormalClosure {
+		t.Errorf("got close status %v, want %v", got, websocket.StatusNormalClosure)
+	}
 }
 
-func TestSendsLinesUpToSizeLimit(t *testing.T) {
+func TestLimitsLinesWaitingForReplies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var received atomic.Int32
+		reply := make(chan struct{})
+		defer close(reply)
+		url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+			go func() {
+				for range reply {
+					conn.Write(ctx, websocket.MessageText, []byte("ok"))
+				}
+			}()
+			for {
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+				received.Add(1)
+			}
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			runEcho(ctx, url, strings.NewReader(strings.Repeat("x\n", protocol.MaxEchoInFlight*2)), io.Discard)
+			close(done)
+		}()
+		synctest.Wait()
+		if got := received.Load(); got != protocol.MaxEchoInFlight {
+			t.Errorf("sent %d lines without replies, want %d", got, protocol.MaxEchoInFlight)
+		}
+		reply <- struct{}{}
+		synctest.Wait()
+		if got := received.Load(); got != protocol.MaxEchoInFlight+1 {
+			t.Errorf("sent %d lines after a reply, want %d", got, protocol.MaxEchoInFlight+1)
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestReconnectsWhenServerStopsResponding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connected := make(chan int32, 10)
+		url := startServer(t, func(ctx context.Context, n int32, conn *websocket.Conn) {
+			connected <- n
+			if n == 1 {
+				<-t.Context().Done() // 受信しないので ping に応答しない
+				return
+			}
+			conn.Read(ctx)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			runTime(ctx, url, io.Discard)
+			close(done)
+		}()
+		<-connected
+		start := time.Now()
+		<-connected
+		if got, want := time.Since(start), pingInterval+pingTimeout+reconnect.DefaultConfig().MinBackoff; got != want {
+			t.Errorf("reconnected after %v, want %v", got, want)
+		}
+		time.Sleep(time.Minute)
+		if len(connected) > 0 {
+			t.Error("disconnected from a server that responds to pings")
+		}
+		cancel()
+		<-done
+	})
+}
+
+func TestStopsInputAtLineOverSizeLimit(t *testing.T) {
 	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
-		conn.SetReadLimit(protocol.MaxEchoBytes)
-		echo(ctx, conn)
+		conn.SetReadLimit(-1)
+		for {
+			typ, msg, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if len(msg) > protocol.MaxEchoBytes {
+				msg = []byte("over the limit")
+			}
+			conn.Write(ctx, typ, msg)
+		}
 	})
 	limit := strings.Repeat("x", protocol.MaxEchoBytes)
 	for _, newline := range []string{"", "\n", "\r\n"} {
 		if got := runWithTimeout(t, t.Context(), url, strings.NewReader(limit+newline)); got != limit+"\n" {
 			t.Errorf("newline %q: got %d bytes, want %d bytes", newline, len(got), len(limit)+1)
 		}
-		if got := runWithTimeout(t, t.Context(), url, strings.NewReader(limit+"x"+newline)); got != "" {
-			t.Errorf("newline %q: got %d bytes over the limit, want none", newline, len(got))
+		if got := runWithTimeout(t, t.Context(), url, strings.NewReader("before\n"+limit+"x"+newline+"after")); got != "before\n" {
+			t.Errorf("newline %q: got %.20q over the limit, want only the line before it", newline, got)
 		}
 	}
 }

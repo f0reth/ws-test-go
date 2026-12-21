@@ -2,145 +2,202 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ws-test/internal/protocol"
 
 	"github.com/coder/websocket"
 	"github.com/go-stomp/stomp/v3"
+	"github.com/go-stomp/stomp/v3/frame"
 )
 
-func dialStomp(t *testing.T, url string) *stomp.Conn {
+const (
+	stompConnect   = "CONNECT\naccept-version:1.1,1.2\n\n\x00"
+	stompSubscribe = "SUBSCRIBE\nid:1\ndestination:" + protocol.TimeTopic + "\n\n\x00"
+)
+
+// heart-beat なら nil を返す。
+func readFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) *frame.Frame {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
-	ws, _, err := websocket.Dial(ctx, url+"/stomp", &websocket.DialOptions{Subprotocols: []string{protocol.STOMPSubprotocol}})
+	f, err := frame.NewReader(strings.NewReader(read(t, ctx, conn))).Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ws.CloseNow() })
-	if got := ws.Subprotocol(); got != protocol.STOMPSubprotocol {
-		t.Errorf("got subprotocol %q, want %q", got, protocol.STOMPSubprotocol)
-	}
-	conn, err := stomp.ConnectWithContext(ctx, websocket.NetConn(ctx, ws, websocket.MessageText))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return conn
+	return f
 }
 
-func subscribe(t *testing.T, conn *stomp.Conn, destination string) *stomp.Subscription {
+func wantFrame(t *testing.T, ctx context.Context, conn *websocket.Conn, command string, headers ...string) {
 	t.Helper()
-	sub, err := conn.Subscribe(destination, stomp.AckAuto)
-	if err != nil {
-		t.Fatal(err)
+	f := readFrame(t, ctx, conn)
+	if f == nil {
+		t.Fatalf("got heart-beat, want %s", command)
 	}
-	return sub
-}
-
-func TestMessageIDAcrossConnections(t *testing.T) {
-	srv := start(t, process)
-	var previous string
-	for range 2 {
-		conn := dialStomp(t, srv.url)
-		msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C)
-		if msg.Err != nil {
-			t.Fatal(msg.Err)
-		}
-		id := msg.Header.Get("message-id")
-		if id == "" || id == previous {
-			t.Fatalf("missing or repeated message-id %q", id)
-		}
-		previous = id
-		if err := conn.Disconnect(); err != nil {
-			t.Fatal(err)
+	if f.Command != command {
+		t.Fatalf("got %s, want %s", f.Command, command)
+	}
+	for i := 0; i < len(headers); i += 2 {
+		if got := f.Header.Get(headers[i]); got != headers[i+1] {
+			t.Errorf("%s: got %s %q, want %q", command, headers[i], got, headers[i+1])
 		}
 	}
 }
 
-func TestStomp(t *testing.T) {
-	srv := start(t, process)
-	conn := dialStomp(t, srv.url)
-	sub := subscribe(t, conn, protocol.TimeTopic)
-	for range 2 {
-		msg := wait(t, sub.C)
-		if msg.Err != nil {
-			t.Fatal(msg.Err)
+func wantHeartBeats(t *testing.T, ctx context.Context, conn *websocket.Conn, count int) {
+	t.Helper()
+	for range count {
+		want := time.Now().Add(time.Second)
+		if f := readFrame(t, ctx, conn); f != nil {
+			t.Fatalf("got %s, want heart-beat", f.Command)
 		}
-		if _, err := time.Parse(time.RFC3339, string(msg.Body)); err != nil {
-			t.Error(err)
+		if !time.Now().Equal(want) {
+			t.Errorf("got heart-beat at %v, want %v", time.Now(), want)
 		}
-	}
-	if err := sub.Unsubscribe(); err != nil {
-		t.Error(err)
-	}
-	if err := conn.Disconnect(); err != nil {
-		t.Error(err)
 	}
 }
 
-func TestStompAcceptsAckAndNack(t *testing.T) {
-	conn := dialStomp(t, start(t, process).url)
-	sub, err := conn.Subscribe(protocol.TimeTopic, stomp.AckClientIndividual)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, respond := range []func(*stomp.Message) error{conn.Ack, conn.Nack} {
-		msg := wait(t, sub.C)
-		if msg.Err != nil {
-			t.Fatal(msg.Err)
+// 実際のクライアントライブラリで一通り通信できることを確認する。
+func TestStompClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, dial := startPipe(t, process)
+		ids := map[string]bool{}
+		for range 2 {
+			ctx, ws := dial("/stomp")
+			if got := ws.Subprotocol(); got != protocol.STOMPSubprotocol {
+				t.Errorf("got subprotocol %q, want %q", got, protocol.STOMPSubprotocol)
+			}
+			conn, err := stomp.Connect(websocket.NetConn(ctx, ws, websocket.MessageText))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := conn.Subscribe(protocol.TimeTopic, stomp.AckClientIndividual)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, respond := range []func(*stomp.Message) error{conn.Ack, conn.Nack} {
+				want := time.Now().Add(time.Second)
+				msg := <-sub.C
+				if msg.Err != nil {
+					t.Fatal(msg.Err)
+				}
+				if got := string(msg.Body); got != want.Format(time.RFC3339) || !time.Now().Equal(want) {
+					t.Errorf("got %q at %v, want at %v", got, time.Now(), want)
+				}
+				// クライアントは、再接続しても message-id で重複を判定する。
+				id := msg.Header.Get(frame.MessageId)
+				if id == "" || ids[id] {
+					t.Errorf("missing or repeated message-id %q", id)
+				}
+				ids[id] = true
+				if err := respond(msg); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := sub.Unsubscribe(); err != nil {
+				t.Error(err)
+			}
+			if err := conn.Disconnect(); err != nil {
+				t.Error(err)
+			}
 		}
-		if err := respond(msg); err != nil {
-			t.Fatal(err)
+	})
+}
+
+func TestStompSession(t *testing.T) {
+	for _, command := range []string{frame.CONNECT, frame.STOMP} {
+		t.Run(command, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, dial := startPipe(t, process)
+				ctx, conn := dial("/stomp")
+				send := func(msg string) {
+					t.Helper()
+					write(t, ctx, conn, msg)
+				}
+
+				send(strings.Replace(stompConnect, frame.CONNECT, command, 1))
+				wantFrame(t, ctx, conn, frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,0")
+				wantHeartBeats(t, ctx, conn, 15) // CONNECT を待つ上限の10秒を過ぎても切断しない
+
+				send(stompSubscribe)
+				wantFrame(t, ctx, conn, frame.MESSAGE, frame.Subscription, "1", frame.Destination, protocol.TimeTopic)
+				for _, command := range []string{frame.ACK, frame.NACK} {
+					send(command + "\nid:x\nreceipt:" + command + "\n\n\x00")
+					wantFrame(t, ctx, conn, frame.RECEIPT, frame.ReceiptId, command)
+				}
+
+				send("UNSUBSCRIBE\nid:other\n\n\x00")
+				wantFrame(t, ctx, conn, frame.MESSAGE, frame.Subscription, "1")
+				send("UNSUBSCRIBE\nid:1\n\n\x00")
+				wantHeartBeats(t, ctx, conn, 1)
+				send(strings.Replace(stompSubscribe, "id:1", "id:2", 1))
+				wantFrame(t, ctx, conn, frame.MESSAGE, frame.Subscription, "2")
+
+				send("DISCONNECT\nreceipt:bye\n\n\x00")
+				wantFrame(t, ctx, conn, frame.RECEIPT, frame.ReceiptId, "bye")
+				wantClose(t, ctx, conn, websocket.StatusNormalClosure)
+			})
+		})
+	}
+}
+
+func TestStompDisconnectsClientWithoutConnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, dial := startPipe(t, process)
+		ctx, conn := dial("/stomp")
+		start := time.Now()
+		if _, msg, err := conn.Read(ctx); err == nil {
+			t.Errorf("got message %q, want disconnection", msg)
 		}
-	}
-	if err := conn.Disconnect(); err != nil {
-		t.Error(err)
-	}
+		if got, want := time.Since(start), 10*time.Second; got != want {
+			t.Errorf("disconnected after %v, want %v", got, want)
+		}
+	})
 }
 
 func TestStompShutdown(t *testing.T) {
-	srv := start(t, process)
-	sub := subscribe(t, dialStomp(t, srv.url), protocol.TimeTopic)
-	wait(t, sub.C)
-	srv.shutdown()
-	if msg := wait(t, sub.C); msg.Err == nil {
-		t.Errorf("got message %q, want error", msg.Body)
-	}
-	if err := wait(t, srv.done); err != nil {
-		t.Error(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		srv, dial := startPipe(t, process)
+		ctx, conn := dial("/stomp")
+		write(t, ctx, conn, stompConnect)
+		wantFrame(t, ctx, conn, frame.CONNECTED)
+		srv.shutdown()
+		wantClose(t, ctx, conn, websocket.StatusGoingAway)
+		if err := <-srv.done; err != nil {
+			t.Error(err)
+		}
+	})
 }
 
-func TestStompRejectsUnknownDestination(t *testing.T) {
-	sub := subscribe(t, dialStomp(t, start(t, process).url), "/topic/unknown")
-	if msg := wait(t, sub.C); msg.Err == nil {
-		t.Errorf("got message %q, want error", msg.Body)
-	}
-}
-
-func TestStompRejectsSecondSubscription(t *testing.T) {
-	conn := dialStomp(t, start(t, process).url)
-	subscribe(t, conn, protocol.TimeTopic)
-	if msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C); msg.Err == nil {
-		t.Errorf("got message %q, want error", msg.Body)
-	}
-}
-
-func TestStompCanResubscribe(t *testing.T) {
-	conn := dialStomp(t, start(t, process).url)
-	if err := subscribe(t, conn, protocol.TimeTopic).Unsubscribe(); err != nil {
-		t.Fatal(err)
-	}
-	if msg := wait(t, subscribe(t, conn, protocol.TimeTopic).C); msg.Err != nil {
-		t.Error(msg.Err)
-	}
-}
-
-func TestStompRejectsSend(t *testing.T) {
-	conn := dialStomp(t, start(t, process).url)
-	if err := conn.Send(protocol.TimeTopic, "text/plain", []byte("x"), stomp.SendOpt.Receipt); err == nil {
-		t.Error("SEND was accepted")
+func TestStompRejectsInvalidFrames(t *testing.T) {
+	for name, tt := range map[string]struct {
+		frames []string
+		want   string
+	}{
+		"not connected":       {[]string{stompSubscribe}, "expected CONNECT"},
+		"old version":         {[]string{"CONNECT\naccept-version:1.0,1.1\n\n\x00"}, "only STOMP 1.2"},
+		"no subscription id":  {[]string{stompConnect, strings.Replace(stompSubscribe, "id:1\n", "", 1)}, "missing subscription id"},
+		"unknown destination": {[]string{stompConnect, strings.Replace(stompSubscribe, protocol.TimeTopic, "/topic/x", 1)}, "unknown destination"},
+		"second subscription": {[]string{stompConnect, stompSubscribe, strings.Replace(stompSubscribe, "id:1", "id:2", 1)}, "only one subscription"},
+		"SEND":                {[]string{stompConnect, "SEND\ndestination:" + protocol.TimeTopic + "\n\nx\x00"}, "unsupported command SEND"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, conn := dial(t, start(t, process).url+"/stomp")
+			for _, f := range tt.frames {
+				write(t, ctx, conn, f)
+			}
+			for {
+				f := readFrame(t, ctx, conn)
+				if f == nil || f.Command != frame.ERROR {
+					continue // エラーより前の応答
+				}
+				if got := f.Header.Get(frame.Message); !strings.Contains(got, tt.want) {
+					t.Errorf("got error %q, want %q", got, tt.want)
+				}
+				break
+			}
+			wantClose(t, ctx, conn, websocket.StatusPolicyViolation)
+		})
 	}
 }
