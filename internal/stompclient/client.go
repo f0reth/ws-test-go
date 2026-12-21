@@ -116,6 +116,8 @@ func (c writeTimeoutConn) Write(p []byte) (int, error) {
 	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
 		return 0, err
 	}
+	// 残しておくと、期限が次の書き込みと重なったときに正常な接続が切れる。
+	defer c.SetWriteDeadline(time.Time{})
 	return c.Conn.Write(p)
 }
 
