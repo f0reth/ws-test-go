@@ -23,9 +23,12 @@ STOMP クライアントは `internal/stompclient` にあり、接続先・購�
 ```go
 cfg := stompclient.DefaultConfig()
 cfg.Concurrency = 16 // 変更したい項目だけ上書きする
-client := stompclient.New("ws://localhost:8080/stomp", "/topic/time", func(msg *stomp.Message) {
+client, err := stompclient.New("ws://localhost:8080/stomp", "/topic/time", func(msg *stomp.Message) {
 	fmt.Printf("%s\n", msg.Body)
 }, cfg)
+if err != nil { // 設定値が不正
+	log.Fatal(err)
+}
 client.Run(ctx) // ctx がキャンセルされるまで受信する
 ```
 

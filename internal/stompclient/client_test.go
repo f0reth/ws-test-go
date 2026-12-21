@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,8 +86,12 @@ func testConfig() Config {
 }
 
 // start はクライアントを起動し、終了すると閉じられる channel を返す。
-func start(ctx context.Context, url string, cfg Config, handle func(*stomp.Message)) <-chan struct{} {
-	client := New(url, testDestination, handle, cfg)
+func start(t *testing.T, ctx context.Context, url string, cfg Config, handle func(*stomp.Message)) <-chan struct{} {
+	t.Helper()
+	client, err := New(url, testDestination, handle, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -105,7 +110,7 @@ func TestProcessesConcurrentlyUpToLimit(t *testing.T) {
 
 	var running, peak atomic.Int32
 	processed := make(chan struct{}, cfg.Concurrency*3)
-	done := start(ctx, url, cfg, func(*stomp.Message) {
+	done := start(t, ctx, url, cfg, func(*stomp.Message) {
 		n := running.Add(1)
 		defer running.Add(-1)
 		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
@@ -138,7 +143,7 @@ func TestReconnectsWithoutInterruptingProcessing(t *testing.T) {
 
 	release, finished := make(chan struct{}), make(chan struct{}, 3)
 	reconnected := make(chan struct{})
-	done := start(ctx, url, cfg, func(msg *stomp.Message) {
+	done := start(t, ctx, url, cfg, func(msg *stomp.Message) {
 		if string(msg.Body) == "1" {
 			close(reconnected)
 		}
@@ -172,7 +177,7 @@ func TestReconnectsWhileQueueIsFull(t *testing.T) {
 
 	release := make(chan struct{})
 	var processed atomic.Int32
-	done := start(ctx, url, cfg, func(*stomp.Message) {
+	done := start(t, ctx, url, cfg, func(*stomp.Message) {
 		<-release
 		processed.Add(1)
 	})
@@ -206,7 +211,7 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 			defer cancel()
 
 			release, processed := make(chan struct{}), make(chan string, capacity+5)
-			done := start(ctx, url, cfg, func(msg *stomp.Message) {
+			done := start(t, ctx, url, cfg, func(msg *stomp.Message) {
 				<-release
 				processed <- string(msg.Body)
 			})
@@ -247,7 +252,7 @@ func TestAcksAfterProcessing(t *testing.T) {
 	defer cancel()
 
 	release := map[string]chan struct{}{"0": make(chan struct{}), "1": make(chan struct{})}
-	done := start(ctx, url, testConfig(), func(msg *stomp.Message) { <-release[string(msg.Body)] })
+	done := start(t, ctx, url, testConfig(), func(msg *stomp.Message) { <-release[string(msg.Body)] })
 	for _, body := range []string{"1", "0"} {
 		select {
 		case id := <-acks:
@@ -286,7 +291,7 @@ func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 	defer cancel()
 
 	started, release := make(chan struct{}, 100), make(chan struct{})
-	done := start(ctx, url, cfg, func(*stomp.Message) {
+	done := start(t, ctx, url, cfg, func(*stomp.Message) {
 		started <- struct{}{}
 		<-release
 	})
@@ -335,7 +340,7 @@ func TestSendsHeartBeats(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.HeartBeatInterval = interval
-	done := start(ctx, url, cfg, func(*stomp.Message) {})
+	done := start(t, ctx, url, cfg, func(*stomp.Message) {})
 	first := wait(t, beats)
 	for range 2 {
 		wait(t, beats)
@@ -363,7 +368,7 @@ func TestPassesDestinationAndConnOpts(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.ConnOpts = []func(*stomp.Conn) error{stomp.ConnOpt.Login("user", "pass")}
-	done := start(ctx, url, cfg, func(*stomp.Message) {})
+	done := start(t, ctx, url, cfg, func(*stomp.Message) {})
 	if got := wait(t, frames).Header.Get(frame.Login); got != "user" {
 		t.Errorf("got login %q, want user", got)
 	}
@@ -372,4 +377,43 @@ func TestPassesDestinationAndConnOpts(t *testing.T) {
 	}
 	cancel()
 	wait(t, done)
+}
+
+func TestNewValidates(t *testing.T) {
+	handle := func(*stomp.Message) {}
+	if _, err := New("", testDestination, nil, DefaultConfig()); err == nil {
+		t.Error("nil handle was accepted")
+	}
+	for name, tt := range map[string]struct {
+		change func(*Config)
+		want   []string // エラーに含まれる項目。空なら正しい設定
+	}{
+		"default":           {func(*Config) {}, nil},
+		"zero allowed":      {func(c *Config) { c.QueueSize, c.HeartBeatInterval, c.ReadTimeout = 0, 0, 0 }, nil},
+		"equal backoff":     {func(c *Config) { c.Reconnect.MaxBackoff = c.Reconnect.MinBackoff }, nil},
+		"Concurrency":       {func(c *Config) { c.Concurrency = 0 }, []string{"Concurrency"}},
+		"QueueSize":         {func(c *Config) { c.QueueSize = -1 }, []string{"QueueSize"}},
+		"ConnectTimeout":    {func(c *Config) { c.ConnectTimeout = 0 }, []string{"ConnectTimeout"}},
+		"HeartBeatInterval": {func(c *Config) { c.HeartBeatInterval = -1 }, []string{"HeartBeatInterval"}},
+		"ReadTimeout":       {func(c *Config) { c.ReadTimeout = -1 }, []string{"ReadTimeout"}},
+		"DisconnectTimeout": {func(c *Config) { c.DisconnectTimeout = 0 }, []string{"DisconnectTimeout"}},
+		"DialTimeout":       {func(c *Config) { c.Reconnect.DialTimeout = 0 }, []string{"DialTimeout"}},
+		"MinBackoff":        {func(c *Config) { c.Reconnect.MinBackoff = 0 }, []string{"MinBackoff"}},
+		"MaxBackoff":        {func(c *Config) { c.Reconnect.MaxBackoff = c.Reconnect.MinBackoff - 1 }, []string{"MaxBackoff"}},
+		"all errors":        {func(c *Config) { *c = Config{} }, []string{"DialTimeout", "MinBackoff", "Concurrency", "ConnectTimeout", "DisconnectTimeout"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tt.change(&cfg)
+			_, err := New("", testDestination, handle, cfg)
+			if (err != nil) != (len(tt.want) > 0) {
+				t.Fatalf("got error %v, want fields %v", err, tt.want)
+			}
+			for _, field := range tt.want {
+				if !strings.Contains(err.Error(), field+" must") {
+					t.Errorf("got error %q, want it to mention %s", err, field)
+				}
+			}
+		})
+	}
 }

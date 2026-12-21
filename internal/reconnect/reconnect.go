@@ -3,6 +3,7 @@ package reconnect
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
@@ -24,6 +25,21 @@ func DefaultConfig() Config {
 		MinBackoff:  500 * time.Millisecond,
 		MaxBackoff:  30 * time.Second,
 	}
+}
+
+// Validate は不正な値をすべてまとめたエラーを返す。なければ nil を返す。
+func (c Config) Validate() error {
+	var errs []error
+	if c.DialTimeout <= 0 {
+		errs = append(errs, errors.New("DialTimeout must be positive"))
+	}
+	if c.MinBackoff <= 0 {
+		errs = append(errs, errors.New("MinBackoff must be positive"))
+	}
+	if c.MaxBackoff < c.MinBackoff {
+		errs = append(errs, errors.New("MaxBackoff must not be less than MinBackoff"))
+	}
+	return errors.Join(errs...)
 }
 
 // Run は接続して session を実行する。session がエラーを返したら、ctx がキャンセルされるまで再接続を繰り返す。

@@ -4,12 +4,17 @@
 //
 //	cfg := stompclient.DefaultConfig()
 //	cfg.Concurrency = 16
-//	client := stompclient.New("ws://localhost:8080/stomp", "/topic/time", handle, cfg)
+//	client, err := stompclient.New("ws://localhost:8080/stomp", "/topic/time", handle, cfg)
+//	if err != nil {
+//		return err
+//	}
 //	client.Run(ctx)
 package stompclient
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"sync"
@@ -30,9 +35,9 @@ type Config struct {
 	QueueSize   int // 処理待ちの上限。超えた分は ack を返さずに破棄する
 
 	ConnectTimeout time.Duration // STOMP の接続確立の上限
-	// 他に送るものがないとき、この間隔で heart-beat を送る。サーバーが求めなければ送らない。
+	// 他に送るものがないとき、この間隔で heart-beat を送る。0 か、サーバーが求めなければ送らない。
 	HeartBeatInterval time.Duration
-	// サーバーからの heart-beat もデータもこの時間の1.5倍届かなければ切断とみなす。
+	// サーバーからの heart-beat もデータもこの時間の1.5倍届かなければ切断とみなす。0 なら検出しない。
 	ReadTimeout       time.Duration
 	DisconnectTimeout time.Duration // 切断の応答を待つ上限
 
@@ -52,6 +57,30 @@ func DefaultConfig() Config {
 	}
 }
 
+// Validate は不正な値をすべてまとめたエラーを返す。なければ nil を返す。
+func (c Config) Validate() error {
+	errs := []error{c.Reconnect.Validate()}
+	if c.Concurrency < 1 {
+		errs = append(errs, errors.New("Concurrency must be at least 1"))
+	}
+	if c.QueueSize < 0 {
+		errs = append(errs, errors.New("QueueSize must not be negative"))
+	}
+	if c.ConnectTimeout <= 0 {
+		errs = append(errs, errors.New("ConnectTimeout must be positive"))
+	}
+	if c.HeartBeatInterval < 0 {
+		errs = append(errs, errors.New("HeartBeatInterval must not be negative"))
+	}
+	if c.ReadTimeout < 0 {
+		errs = append(errs, errors.New("ReadTimeout must not be negative"))
+	}
+	if c.DisconnectTimeout <= 0 {
+		errs = append(errs, errors.New("DisconnectTimeout must be positive"))
+	}
+	return errors.Join(errs...)
+}
+
 // Client は1つの宛先を購読する。New で作る。
 type Client struct {
 	url         string
@@ -61,9 +90,16 @@ type Client struct {
 }
 
 // New は url に接続して destination を購読するクライアントを作る。接続は Run で始まる。
+// cfg に不正な値があればエラーを返す。
 // handle は最大 cfg.Concurrency 件が同時に呼ばれ、切断や終了の操作があっても中断されない。
-func New(url, destination string, handle func(*stomp.Message), cfg Config) *Client {
-	return &Client{url: url, destination: destination, handle: handle, cfg: cfg}
+func New(url, destination string, handle func(*stomp.Message), cfg Config) (*Client, error) {
+	if handle == nil {
+		return nil, errors.New("stompclient: handle is nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("stompclient: invalid config: %w", err)
+	}
+	return &Client{url: url, destination: destination, handle: handle, cfg: cfg}, nil
 }
 
 // Run は ctx がキャンセルされるまで受信し、処理中のメッセージの完了を待って ack を返してから切断する。

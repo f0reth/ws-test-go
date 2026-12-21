@@ -41,7 +41,11 @@ func main() {
 	case "time":
 		runTime(ctx, serverURL+"/time", os.Stdout)
 	case "stomp":
-		stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, stompclient.DefaultConfig()).Run(ctx)
+		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, stompclient.DefaultConfig())
+		if err != nil {
+			log.Fatal(err)
+		}
+		client.Run(ctx)
 	default:
 		log.Fatal("usage: client echo|time|stomp")
 	}
