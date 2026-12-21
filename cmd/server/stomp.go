@@ -21,6 +21,9 @@ var errStompDisconnect = errors.New("client sent DISCONNECT")
 
 func (s *server) stomp(ctx context.Context, conn *websocket.Conn) error {
 	nc := websocket.NetConn(ctx, conn, websocket.MessageText)
+	if err := nc.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
 	session := stompSession{conn: nc, writer: frame.NewWriter(nc)}
 
 	frames := make(chan *frame.Frame)
@@ -127,9 +130,11 @@ func (s *stompSession) connect(f *frame.Frame) error {
 	if !slices.Contains(strings.Split(f.Header.Get(frame.AcceptVersion), ","), "1.2") {
 		return errors.New("only STOMP 1.2 is supported")
 	}
+	if err := s.conn.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
 	s.connected = true
-	// 送信は sendTime の1秒間隔。クライアントには10秒間隔を求める。
-	return s.write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,10000"))
+	return s.write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,0"))
 }
 
 func (s *stompSession) sendReceipt(f *frame.Frame) error {

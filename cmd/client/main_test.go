@@ -59,6 +59,26 @@ func runWithTimeout(t *testing.T, ctx context.Context, url string, in io.Reader)
 	}
 }
 
+func TestTimeStopsOnOutputError(t *testing.T) {
+	url := startServer(t, func(ctx context.Context, _ int32, conn *websocket.Conn) {
+		conn.Write(ctx, websocket.MessageText, []byte("time"))
+		conn.Read(ctx)
+	})
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	done := make(chan struct{})
+	go func() {
+		runTime(t.Context(), url, w)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client continued after output error")
+	}
+}
+
 func TestReadLinesStopsWithUnsentInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)

@@ -299,6 +299,38 @@ func TestNacksFailedMessages(t *testing.T) {
 	wait(t, done)
 }
 
+func TestNacksLargeBacklogWithoutReconnecting(t *testing.T) {
+	const count = 2000
+	responses := make(chan string, count)
+	url := startServer(t, func(ctx context.Context, n int32, ws *websocket.Conn) {
+		if n > 1 {
+			t.Error("reconnected")
+		}
+		forwardResponses(serve(ctx, ws, count), responses)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Concurrency, cfg.QueueSize = 1, 0
+	release := make(chan struct{})
+	done := start(t, ctx, url, cfg, func(*stomp.Message) error {
+		<-release
+		return nil
+	})
+	for i := 1; i < count; i++ {
+		if got, want := wait(t, responses), "NACK ack-"+strconv.Itoa(i); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+	close(release)
+	if got := wait(t, responses); got != "ACK ack-0" {
+		t.Errorf("got %s, want ACK ack-0", got)
+	}
+	cancel()
+	wait(t, done)
+}
+
 func TestNacksMessagesOverCapacity(t *testing.T) {
 	responses := make(chan string, 2)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
@@ -368,6 +400,31 @@ func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	if got := processed.Load(); got != 1 {
 		t.Errorf("processed %d times, want 1", got)
 	}
+}
+
+func TestQueuedDuplicateRetriesAfterFailure(t *testing.T) {
+	cfg := testConfig()
+	cfg.Concurrency = 1
+	cfg.DedupKey = func(*stomp.Message) (string, error) { return "same", nil }
+	responses := make(chan string, 2)
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		forwardResponses(serve(ctx, ws, 2), responses)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := start(t, ctx, url, cfg, func(msg *stomp.Message) error {
+		if string(msg.Body) == "0" {
+			return errors.New("failed")
+		}
+		return nil
+	})
+	for _, want := range []string{"NACK ack-0", "ACK ack-1"} {
+		if got := wait(t, responses); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+	cancel()
+	wait(t, done)
 }
 
 func TestDuplicatesShareResultWithoutBlockingWorkers(t *testing.T) {

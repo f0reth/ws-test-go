@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sync"
 	"time"
 
 	"ws-test/internal/protocol"
@@ -59,19 +58,16 @@ func (c *Client) receive(ctx context.Context, ws *websocket.Conn, q *workQueue) 
 	if err != nil {
 		return err
 	}
-	var nacking sync.Mutex
-	nack := func(msg *stomp.Message) {
-		nacking.Lock()
-		defer nacking.Unlock()
-		// 送信キューが埋まったまま接続が壊れると、go-stomp は時間切れまで応答も切断も待たせる。
-		for connCtx.Err() == nil && conn.Stats().CurrentWriteChanSize > 0 {
-			time.Sleep(time.Millisecond)
-		}
-		if connCtx.Err() == nil {
-			respond(msg, false)
-		}
-	}
+	// 受信を止めると go-stomp の送信も止まるため、破棄分の NACK は別に送る。
+	nacks := make(chan *stomp.Message)
+	go sendNacks(connCtx, conn, nacks)
+	var pending []*stomp.Message
 	for {
+		var next *stomp.Message
+		var send chan<- *stomp.Message // 送るものがなければ nil のままにして選ばれないようにする
+		if len(pending) > 0 {
+			next, send = pending[0], nacks
+		}
 		select {
 		case <-q.done:
 			return disconnect(conn, sub)
@@ -84,8 +80,28 @@ func (c *Client) receive(ctx context.Context, ws *websocket.Conn, q *workQueue) 
 			}
 			if !q.enqueue(msg) {
 				log.Print("queue is full; message dropped")
-				go nack(msg) // 受信を止めると go-stomp の送信も止まるため、待たない
+				pending = append(pending, msg)
 			}
+		case send <- next:
+			pending = pending[1:]
+		}
+	}
+}
+
+func sendNacks(ctx context.Context, conn *stomp.Conn, nacks <-chan *stomp.Message) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-nacks:
+			// 送信キューが埋まると go-stomp は切断も時間切れまで待たせる。
+			for ctx.Err() == nil && conn.Stats().CurrentWriteChanSize > 0 {
+				time.Sleep(time.Millisecond)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			respond(msg, false)
 		}
 	}
 }

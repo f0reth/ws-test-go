@@ -66,6 +66,7 @@ func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 	lines := make(chan string)
 	// 未送信の行がなくなったら再接続をやめる。返信は待つため、communicate には ctx を渡す。
 	inputCtx, endInput := context.WithCancel(ctx)
+	defer endInput()
 	go func() {
 		defer close(lines)
 		defer endInput()
@@ -140,7 +141,10 @@ func communicate(ctx context.Context, conn *websocket.Conn, lines <-chan string,
 			pending++
 			outbox <- line
 		case msg := <-inbox:
-			fmt.Fprintf(out, "%s\n", msg)
+			if _, err := fmt.Fprintf(out, "%s\n", msg); err != nil {
+				log.Printf("write output: %v", err)
+				return nil
+			}
 			if pending > 0 {
 				pending--
 			}
