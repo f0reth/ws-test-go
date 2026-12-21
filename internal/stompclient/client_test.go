@@ -48,11 +48,21 @@ func serve(ctx context.Context, ws *websocket.Conn, count int) *frame.Reader {
 		f := frame.New(frame.MESSAGE,
 			frame.Destination, sub.Header.Get(frame.Destination),
 			frame.Subscription, sub.Header.Get(frame.Id),
-			frame.MessageId, strconv.Itoa(i))
+			frame.MessageId, strconv.Itoa(i),
+			frame.Ack, "ack-"+strconv.Itoa(i))
 		f.Body = []byte(strconv.Itoa(i))
 		w.Write(f)
 	}
 	return r
+}
+
+// waitDisconnect はクライアントが切断するまで、届いた ack などを読み捨てる。
+func waitDisconnect(r *frame.Reader) {
+	for {
+		if f, err := r.Read(); err != nil || f != nil && f.Command == frame.DISCONNECT {
+			return
+		}
+	}
 }
 
 func wait[T any](t *testing.T, ch <-chan T) T {
@@ -88,7 +98,7 @@ func start(ctx context.Context, url string, cfg Config, handle func(*stomp.Messa
 func TestProcessesConcurrentlyUpToLimit(t *testing.T) {
 	cfg := testConfig()
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
-		serve(ctx, ws, cfg.Concurrency*3).Read()
+		waitDisconnect(serve(ctx, ws, cfg.Concurrency*3))
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -121,7 +131,7 @@ func TestReconnectsWithoutInterruptingProcessing(t *testing.T) {
 			ws.Close(websocket.StatusGoingAway, "")
 			return
 		}
-		r.Read()
+		waitDisconnect(r)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -155,7 +165,7 @@ func TestReconnectsWhileQueueIsFull(t *testing.T) {
 			return
 		}
 		close(reconnected)
-		serve(ctx, ws, 0).Read()
+		waitDisconnect(serve(ctx, ws, 0))
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -190,7 +200,7 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 					return
 				}
 				close(reconnected) // 1回目の接続のメッセージはすべて受信済み
-				serve(ctx, ws, 0).Read()
+				waitDisconnect(serve(ctx, ws, 0))
 			})
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -220,21 +230,57 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 	}
 }
 
-func TestCancelDisconnectsAndWaitsForProcessing(t *testing.T) {
+// 処理が終わったメッセージにだけ、終わった順に ack を返す。
+func TestAcksAfterProcessing(t *testing.T) {
+	acks := make(chan string, 2)
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		r := serve(ctx, ws, 2)
+		for {
+			f, err := r.Read()
+			if err != nil || f.Command != frame.ACK {
+				return
+			}
+			acks <- f.Header.Get(frame.Id)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	release := map[string]chan struct{}{"0": make(chan struct{}), "1": make(chan struct{})}
+	done := start(ctx, url, testConfig(), func(msg *stomp.Message) { <-release[string(msg.Body)] })
+	for _, body := range []string{"1", "0"} {
+		select {
+		case id := <-acks:
+			t.Fatalf("got %s before processing finished", id)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(release[body])
+		if got, want := wait(t, acks), "ack-"+body; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+	cancel()
+	wait(t, done)
+}
+
+// キャンセルされても、処理中のメッセージの ack を返してから切断する。
+func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 	cfg := testConfig()
-	command := make(chan string, 1)
+	commands := make(chan string, 100)
 	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
 		// 処理待ちのメッセージが溜まっていても切断できることを確認するため、多めに送る。
 		r := serve(ctx, ws, 100)
-		f, err := r.Read()
-		if err != nil {
-			command <- err.Error()
-			return
+		for {
+			f, err := r.Read()
+			if err != nil {
+				return
+			}
+			commands <- f.Command
+			if f.Command == frame.DISCONNECT {
+				frame.NewWriter(websocket.NetConn(ctx, ws, websocket.MessageText)).
+					Write(frame.New(frame.RECEIPT, frame.ReceiptId, f.Header.Get(frame.Receipt)))
+			}
 		}
-		command <- f.Command
-		frame.NewWriter(websocket.NetConn(ctx, ws, websocket.MessageText)).
-			Write(frame.New(frame.RECEIPT, frame.ReceiptId, f.Header.Get(frame.Receipt)))
-		r.Read()
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -248,15 +294,56 @@ func TestCancelDisconnectsAndWaitsForProcessing(t *testing.T) {
 		wait(t, started)
 	}
 	cancel()
-	if got := wait(t, command); got != frame.DISCONNECT {
-		t.Errorf("got %q, want DISCONNECT", got)
-	}
 	select {
 	case <-done:
 		t.Fatal("stopped while processing")
+	case got := <-commands:
+		t.Fatalf("got %s while processing", got)
 	case <-time.After(200 * time.Millisecond):
 	}
 	close(release)
+	for range cfg.Concurrency {
+		if got := wait(t, commands); got != frame.ACK {
+			t.Errorf("got %s, want ACK", got)
+		}
+	}
+	if got := wait(t, commands); got != frame.DISCONNECT {
+		t.Errorf("got %s, want DISCONNECT", got)
+	}
+	wait(t, done)
+}
+
+func TestSendsHeartBeats(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	beats := make(chan time.Time, 100)
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		nc := websocket.NetConn(ctx, ws, websocket.MessageText)
+		r := frame.NewReader(nc)
+		r.Read() // CONNECT
+		frame.NewWriter(nc).Write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "0,1"))
+		r.Read() // SUBSCRIBE
+		for {
+			f, err := r.Read()
+			if err != nil || f != nil {
+				return
+			}
+			beats <- time.Now()
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.HeartBeatInterval = interval
+	done := start(ctx, url, cfg, func(*stomp.Message) {})
+	first := wait(t, beats)
+	for range 2 {
+		wait(t, beats)
+	}
+	if got := time.Since(first); got < interval*3/2 {
+		t.Errorf("sent 2 heart-beats in %v, want about %v", got, 2*interval)
+	}
+	cancel()
 	wait(t, done)
 }
 

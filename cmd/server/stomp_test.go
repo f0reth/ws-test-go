@@ -60,6 +60,26 @@ func TestStomp(t *testing.T) {
 	}
 }
 
+func TestStompAcceptsAck(t *testing.T) {
+	conn := dialStomp(t, start(t, process).url)
+	sub, err := conn.Subscribe(protocol.TimeTopic, stomp.AckClientIndividual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // ack を返しても切断されず、次のメッセージが届く
+		msg := wait(t, sub.C)
+		if msg.Err != nil {
+			t.Fatal(msg.Err)
+		}
+		if err := conn.Ack(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Disconnect(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestStompShutdown(t *testing.T) {
 	srv := start(t, process)
 	sub := subscribe(t, dialStomp(t, srv.url), protocol.TimeTopic)

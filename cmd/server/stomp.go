@@ -110,6 +110,8 @@ func (s *stompSession) handle(f *frame.Frame) error {
 			s.sub = ""
 		}
 		return s.sendReceipt(f)
+	case frame.ACK: // 時刻は再送しないので、受け取るだけで記録しない
+		return s.sendReceipt(f)
 	case frame.DISCONNECT:
 		if err := s.sendReceipt(f); err != nil {
 			return err
@@ -128,8 +130,8 @@ func (s *stompSession) connect(f *frame.Frame) error {
 		return errors.New("only STOMP 1.2 is supported")
 	}
 	s.connected = true
-	// sendTime が1秒ごとに必ず何かを送る。クライアントからの heart-beat は求めない。
-	return s.write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,0"))
+	// sendTime が1秒ごとに必ず何かを送る。クライアントには10秒ごとの heart-beat を求める。
+	return s.write(frame.New(frame.CONNECTED, frame.Version, "1.2", frame.HeartBeat, "1000,10000"))
 }
 
 func (s *stompSession) sendReceipt(f *frame.Frame) error {
@@ -150,10 +152,12 @@ func (s *stompSession) sendTime(now time.Time) error {
 	}
 	body := []byte(now.Format(time.RFC3339))
 	s.lastMsgID++
+	id := strconv.Itoa(s.lastMsgID)
 	f := frame.New(frame.MESSAGE,
 		frame.Destination, protocol.TimeTopic,
 		frame.Subscription, s.sub,
-		frame.MessageId, strconv.Itoa(s.lastMsgID),
+		frame.MessageId, id,
+		frame.Ack, id,
 		frame.ContentType, "text/plain",
 		frame.ContentLength, strconv.Itoa(len(body)))
 	f.Body = body

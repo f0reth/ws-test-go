@@ -1,5 +1,6 @@
 // Package stompclient は、WebSocket 上の STOMP 1.2 で1つの宛先を購読し、
-// 受信したメッセージを並列に処理するクライアントを提供する。切断されると自動で再接続する。
+// 受信したメッセージを並列に処理するクライアントを提供する。処理が終わったメッセージには ack を返す。
+// 切断されると自動で再接続する。
 //
 //	cfg := stompclient.DefaultConfig()
 //	cfg.Concurrency = 16
@@ -26,10 +27,12 @@ type Config struct {
 	Reconnect reconnect.Config
 
 	Concurrency int // 同時処理数（処理用の goroutine の数）。1以上
-	QueueSize   int // 処理待ちの上限。超えた分は破棄する
+	QueueSize   int // 処理待ちの上限。超えた分は ack を返さずに破棄する
 
 	ConnectTimeout time.Duration // STOMP の接続確立の上限
-	// サーバーからの heart-beat もデータもこの時間（+ライブラリの猶予5秒）届かなければ切断とみなす。
+	// 他に送るものがないとき、この間隔で heart-beat を送る。サーバーが求めなければ送らない。
+	HeartBeatInterval time.Duration
+	// サーバーからの heart-beat もデータもこの時間の1.5倍届かなければ切断とみなす。
 	ReadTimeout       time.Duration
 	DisconnectTimeout time.Duration // 切断の応答を待つ上限
 
@@ -43,6 +46,7 @@ func DefaultConfig() Config {
 		Concurrency:       8,
 		QueueSize:         256,
 		ConnectTimeout:    10 * time.Second,
+		HeartBeatInterval: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		DisconnectTimeout: 5 * time.Second,
 	}
@@ -62,36 +66,46 @@ func New(url, destination string, handle func(*stomp.Message), cfg Config) *Clie
 	return &Client{url: url, destination: destination, handle: handle, cfg: cfg}
 }
 
-// Run は ctx がキャンセルされるまで受信し、処理中のメッセージの完了を待ってから戻る。
+// Run は ctx がキャンセルされるまで受信し、処理中のメッセージの完了を待って ack を返してから切断する。
 // 処理は接続が切れても続く。処理待ちのメッセージは ctx がキャンセルされると破棄する。
 func (c *Client) Run(ctx context.Context) {
 	// 受け付けたメッセージ（処理中と処理待ち）の数だけ埋まる。queue も同じ容量なので、受け付けたものは必ず入る。
 	accepted := make(chan struct{}, c.cfg.Concurrency+c.cfg.QueueSize)
 	queue := make(chan *stomp.Message, cap(accepted))
-	var dispatcher sync.WaitGroup
-	dispatcher.Go(func() { c.dispatch(ctx, queue, accepted) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.dispatch(ctx, queue, accepted)
+	}()
+	context.AfterFunc(ctx, func() { log.Print("waiting for running tasks") })
 	reconnect.Run(ctx, c.url, c.cfg.Reconnect, func(ws *websocket.Conn) error {
-		return c.receive(ctx, ws, queue, accepted)
+		return c.receive(ctx, ws, queue, accepted, done)
 	}, protocol.STOMPSubprotocol)
-	close(queue)
-	log.Print("waiting for running tasks")
-	dispatcher.Wait()
+	<-done
 }
 
-// dispatch は queue のメッセージ1件ごとに goroutine を起動して処理し、すべての完了を待ってから戻る。
-// 同時に動く goroutine は cfg.Concurrency 個まで。
+// dispatch は queue のメッセージ1件ごとに goroutine を起動し、処理して ack を返す。
+// ctx がキャンセルされたら新しい処理は始めず、処理中のものの完了を待ってから戻る。同時に動く goroutine は cfg.Concurrency 個まで。
 func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, accepted <-chan struct{}) {
 	var tasks sync.WaitGroup
 	defer tasks.Wait()
 	slots := make(chan struct{}, c.cfg.Concurrency)
 	for {
 		slots <- struct{}{} // 空きができてから取り出す
-		msg, ok := <-queue
-		if !ok || ctx.Err() != nil {
+		var msg *stomp.Message
+		select {
+		case msg = <-queue:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		tasks.Go(func() {
 			c.handle(msg)
+			// 受信した接続が切れていれば失敗する。別の接続では ack を返せない。
+			if err := msg.Conn.Ack(msg); err != nil {
+				log.Printf("ack: %v", err)
+			}
 			<-accepted
 			<-slots
 		})
@@ -99,11 +113,12 @@ func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, acce
 }
 
 // receive は destination を購読し、受信したメッセージを queue に入れる。
+// 処理中のメッセージの ack を送れるよう、ctx のキャンセルではなく、処理がすべて終わって done が閉じられたら切断する。
 // accepted が一杯なら破棄する。受信を止めて待つと、その間の切断を検知できないため。
-func (c *Client) receive(ctx context.Context, ws *websocket.Conn, queue chan<- *stomp.Message, accepted chan<- struct{}) error {
+func (c *Client) receive(ctx context.Context, ws *websocket.Conn, queue chan<- *stomp.Message, accepted chan<- struct{}, done <-chan struct{}) error {
 	defer ws.CloseNow()
 
-	// 通信中に ctx がキャンセルされると正常に切断できないので、通信には別の Context を使う。
+	// 通信中に ctx がキャンセルされると ack の送信や正常な切断ができないので、通信には別の Context を使う。
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
@@ -113,13 +128,13 @@ func (c *Client) receive(ctx context.Context, ws *websocket.Conn, queue chan<- *
 	}
 	defer conn.MustDisconnect()
 
-	sub, err := conn.Subscribe(c.destination, stomp.AckAuto)
+	sub, err := conn.Subscribe(c.destination, stomp.AckClientIndividual)
 	if err != nil {
 		return err
 	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-done:
 			return disconnect(conn, sub)
 		case msg := <-sub.C:
 			if msg.Err != nil {
@@ -140,7 +155,10 @@ func (c *Client) connect(ctx context.Context, conn net.Conn) (*stomp.Conn, error
 	defer cancel()
 	opts := append([]func(*stomp.Conn) error{
 		stomp.ConnOpt.AcceptVersion(stomp.V12),
-		stomp.ConnOpt.HeartBeat(0, c.cfg.ReadTimeout),
+		stomp.ConnOpt.HeartBeat(c.cfg.HeartBeatInterval, c.cfg.ReadTimeout),
+		// ライブラリは既定で送信を5秒早め、受信を5秒長く待つ。送信は間隔どおりにし、受信にだけ猶予を持たせる。
+		stomp.ConnOpt.HeartBeatError(0),
+		stomp.ConnOpt.HeartBeatGracePeriodMultiplier(1.5),
 		stomp.ConnOpt.DisconnectReceiptTimeout(c.cfg.DisconnectTimeout),
 	}, c.cfg.ConnOpts...)
 	return stomp.ConnectWithContext(ctx, conn, opts...)
