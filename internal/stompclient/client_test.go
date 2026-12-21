@@ -307,6 +307,120 @@ func TestDoesNotAckFailedMessages(t *testing.T) {
 	wait(t, done)
 }
 
+func bodyKey(msg *stomp.Message) (string, error) { return string(msg.Body), nil }
+
+// 処理中に接続が切れて同じメッセージが再び届いたら、処理は1回だけにし、新しい接続で ack を返す。
+func TestProcessesRedeliveredMessageOnce(t *testing.T) {
+	redelivered, acks := make(chan struct{}), make(chan string, 1)
+	url := startServer(t, func(ctx context.Context, n int32, ws *websocket.Conn) {
+		r := serve(ctx, ws, 1)
+		if n == 1 {
+			ws.Close(websocket.StatusGoingAway, "")
+			return
+		}
+		close(redelivered)
+		if f, err := r.Read(); err == nil {
+			acks <- f.Command + " " + f.Header.Get(frame.Id)
+		}
+		waitDisconnect(r)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.DedupKey = bodyKey
+	release := make(chan struct{})
+	var processed atomic.Int32
+	done := start(t, ctx, url, cfg, func(*stomp.Message) error {
+		processed.Add(1)
+		<-release
+		return nil
+	})
+	wait(t, redelivered)
+	select {
+	case got := <-acks:
+		t.Fatalf("got %s while processing", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	if got := wait(t, acks); got != "ACK ack-0" {
+		t.Errorf("got %s, want ACK ack-0", got)
+	}
+	cancel()
+	wait(t, done)
+	if got := processed.Load(); got != 1 {
+		t.Errorf("processed %d times, want 1", got)
+	}
+}
+
+// 処理中のものがキャンセル後に失敗しても、終わるのを待っていた重複メッセージの処理は始めない。
+func TestDoesNotRetryDuplicatesAfterCancel(t *testing.T) {
+	cfg := testConfig()
+	cfg.DedupKey = func(*stomp.Message) (string, error) { return "same", nil }
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		waitDisconnect(serve(ctx, ws, cfg.Concurrency))
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	started, release := make(chan struct{}, cfg.Concurrency), make(chan struct{})
+	done := start(t, ctx, url, cfg, func(*stomp.Message) error {
+		started <- struct{}{}
+		<-release
+		return errors.New("failed")
+	})
+	wait(t, started)
+	time.Sleep(100 * time.Millisecond) // 残りのメッセージが待ち始めるのを待つ
+	cancel()
+	close(release)
+	wait(t, done)
+	if n := len(started); n > 0 {
+		t.Errorf("started %d more tasks after cancel", n)
+	}
+}
+
+// 一意な値を取り出せないメッセージは処理せず、ack も返さない。
+func TestDoesNotProcessMessagesWithoutDedupKey(t *testing.T) {
+	acks := make(chan string, 3)
+	url := startServer(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
+		r := serve(ctx, ws, 3)
+		for {
+			f, err := r.Read()
+			if err != nil || f.Command != frame.ACK {
+				return
+			}
+			acks <- f.Header.Get(frame.Id)
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Concurrency = 1 // 届いた順に1件ずつ処理させる
+	cfg.DedupKey = func(msg *stomp.Message) (string, error) {
+		switch string(msg.Body) {
+		case "0":
+			return "", errors.New("invalid")
+		case "1":
+			return "", nil
+		}
+		return bodyKey(msg)
+	}
+	processed := make(chan string, 3)
+	done := start(t, ctx, url, cfg, func(msg *stomp.Message) error {
+		processed <- string(msg.Body)
+		return nil
+	})
+	if got := wait(t, processed); got != "2" {
+		t.Errorf("processed %s, want 2", got)
+	}
+	if got := wait(t, acks); got != "ack-2" {
+		t.Errorf("got %s, want ack-2", got)
+	}
+	cancel()
+	wait(t, done)
+}
+
 // キャンセルされても、処理中のメッセージの ack を返してから切断する。
 func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 	cfg := testConfig()
@@ -433,6 +547,7 @@ func TestNewValidates(t *testing.T) {
 		"equal backoff":     {func(c *Config) { c.Reconnect.MaxBackoff = c.Reconnect.MinBackoff }, nil},
 		"Concurrency":       {func(c *Config) { c.Concurrency = 0 }, []string{"Concurrency"}},
 		"QueueSize":         {func(c *Config) { c.QueueSize = -1 }, []string{"QueueSize"}},
+		"DedupTTL":          {func(c *Config) { c.DedupTTL = 0 }, []string{"DedupTTL"}},
 		"ConnectTimeout":    {func(c *Config) { c.ConnectTimeout = 0 }, []string{"ConnectTimeout"}},
 		"HeartBeatInterval": {func(c *Config) { c.HeartBeatInterval = -1 }, []string{"HeartBeatInterval"}},
 		"ReadTimeout":       {func(c *Config) { c.ReadTimeout = -1 }, []string{"ReadTimeout"}},
@@ -440,7 +555,7 @@ func TestNewValidates(t *testing.T) {
 		"DialTimeout":       {func(c *Config) { c.Reconnect.DialTimeout = 0 }, []string{"DialTimeout"}},
 		"MinBackoff":        {func(c *Config) { c.Reconnect.MinBackoff = 0 }, []string{"MinBackoff"}},
 		"MaxBackoff":        {func(c *Config) { c.Reconnect.MaxBackoff = c.Reconnect.MinBackoff - 1 }, []string{"MaxBackoff"}},
-		"all errors":        {func(c *Config) { *c = Config{} }, []string{"DialTimeout", "MinBackoff", "Concurrency", "ConnectTimeout", "DisconnectTimeout"}},
+		"all errors":        {func(c *Config) { *c = Config{} }, []string{"DialTimeout", "MinBackoff", "Concurrency", "DedupTTL", "ConnectTimeout", "DisconnectTimeout"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := DefaultConfig()

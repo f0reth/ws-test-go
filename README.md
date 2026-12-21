@@ -16,13 +16,16 @@ go run ./cmd/client stomp # STOMP で時刻を受信して処理し続ける（C
 go test ./...
 ```
 
-受信データの処理は、`/echo` は `cmd/server/main.go`、`/stomp` は `cmd/client/main.go` の `process` に書く。
+受信データの処理は、`/echo` は `cmd/server/main.go`、`/stomp` は `cmd/client/main.go` の `process` に書く。`/stomp` のデータから一意な値を取り出す処理は、同じファイルの `dedupKey` に書く。
 
 STOMP クライアントは `internal/stompclient` にあり、接続先・購読先・処理を渡して使う。
 
 ```go
 cfg := stompclient.DefaultConfig()
 cfg.Concurrency = 16 // 変更したい項目だけ上書きする
+cfg.DedupKey = func(msg *stomp.Message) (string, error) { // 同じ値を返すデータは一度しか処理しない
+	return string(msg.Body), nil // 時刻をそのまま使う。JSON なら、デコードして ID などを返す
+}
 client, err := stompclient.New("ws://localhost:8080/stomp", "/topic/time", func(msg *stomp.Message) error {
 	_, err := fmt.Printf("%s\n", msg.Body)
 	return err // エラーならログに出し、ack を返さない
@@ -38,5 +41,6 @@ client.Run(ctx) // ctx がキャンセルされるまで受信する
 - クライアントは切断されると0.5〜30秒の間隔（失敗するたびに延長し、接続が30秒以上続いたら戻す）で再接続する。返信待ちだったメッセージは再送しない。
 - `echo` は入力が終わると、未送信の行がなければ再接続せずに終了する。64 KiB を超える行があれば、そこで入力を終える。
 - STOMP クライアントは切断されても受信済みデータの処理を続け、Ctrl+C では処理中のものの完了を待って ack を返してから切断する（処理待ちのものは破棄。もう一度 Ctrl+C で即終了）。切断中に配信されたデータは受け取れない。
-- STOMP クライアントは、破棄したデータ、処理がエラーになったデータ、処理が終わる前に接続が切れたデータには ack を返さない。未 ack のデータを再送するサーバーでは、同じデータを2回処理することがある。
+- STOMP クライアントは、破棄したデータ、処理がエラーになったデータ、処理が終わる前に接続が切れたデータには ack を返さない。未 ack のデータを再送するサーバーでは、同じデータが再び届くことがある。
+- STOMP クライアントは、`DedupKey` を設定すると、処理に成功したデータが再び届いても処理せずに ack だけを返す（処理中なら終わるのを待つ。処理に失敗していれば処理し直す）。覚えているのは処理に成功してから10分間（`DedupTTL`）で、再起動すると忘れる。
 - STOMP クライアントは、他に送るものがなければ10秒ごとに heart-beat を送る。

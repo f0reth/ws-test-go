@@ -41,7 +41,9 @@ func main() {
 	case "time":
 		runTime(ctx, serverURL+"/time", os.Stdout)
 	case "stomp":
-		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, stompclient.DefaultConfig())
+		cfg := stompclient.DefaultConfig()
+		cfg.DedupKey = dedupKey
+		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, cfg)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -56,6 +58,11 @@ func main() {
 func process(msg *stomp.Message) error {
 	_, err := fmt.Printf("%s\n", msg.Body)
 	return err
+}
+
+// dedupKey は STOMP で受信したデータから一意な値を取り出す。同じ値のデータは一度しか処理しない。
+func dedupKey(msg *stomp.Message) (string, error) {
+	return string(msg.Body), nil // 時刻は1秒ごとに変わるので、そのまま使う
 }
 
 // runEcho は ctx がキャンセルされるか、in をすべて送って返信を受け取るまで通信する。

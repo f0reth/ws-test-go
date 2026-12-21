@@ -34,6 +34,12 @@ type Config struct {
 	Concurrency int // 同時処理数（処理用の goroutine の数）。1以上
 	QueueSize   int // 処理待ちの上限。超えた分は ack を返さずに破棄する
 
+	// DedupKey はメッセージから一意な値を取り出す。同じ値のメッセージが再び届いたら、処理せずに ack だけを返す。
+	// エラーか空文字列を返したメッセージは処理せず、ack も返さない。nil なら重複を確認しない。
+	DedupKey func(*stomp.Message) (string, error)
+	// 処理に成功した値を覚えておく時間。ack が届かずに切断されてから、再接続して再送されるまでの時間より長くする。
+	DedupTTL time.Duration
+
 	ConnectTimeout time.Duration // STOMP の接続確立の上限
 	// 他に送るものがないとき、この間隔で heart-beat を送る。0 か、サーバーが求めなければ送らない。
 	HeartBeatInterval time.Duration
@@ -50,6 +56,7 @@ func DefaultConfig() Config {
 		Reconnect:         reconnect.DefaultConfig(),
 		Concurrency:       8,
 		QueueSize:         256,
+		DedupTTL:          10 * time.Minute,
 		ConnectTimeout:    10 * time.Second,
 		HeartBeatInterval: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -65,6 +72,9 @@ func (c Config) Validate() error {
 	}
 	if c.QueueSize < 0 {
 		errs = append(errs, errors.New("QueueSize must not be negative"))
+	}
+	if c.DedupTTL <= 0 {
+		errs = append(errs, errors.New("DedupTTL must be positive"))
 	}
 	if c.ConnectTimeout <= 0 {
 		errs = append(errs, errors.New("ConnectTimeout must be positive"))
@@ -87,6 +97,7 @@ type Client struct {
 	destination string
 	handle      func(*stomp.Message) error
 	cfg         Config
+	dedup       *dedup
 }
 
 // New は url に接続して destination を購読するクライアントを作る。接続は Run で始まる。
@@ -100,7 +111,7 @@ func New(url, destination string, handle func(*stomp.Message) error, cfg Config)
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("stompclient: invalid config: %w", err)
 	}
-	return &Client{url: url, destination: destination, handle: handle, cfg: cfg}, nil
+	return &Client{url: url, destination: destination, handle: handle, cfg: cfg, dedup: newDedup(cfg.DedupTTL)}, nil
 }
 
 // Run は ctx がキャンセルされるまで受信し、処理中のメッセージの完了を待って ack を返してから切断する。
@@ -138,8 +149,8 @@ func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, acce
 			return
 		}
 		tasks.Go(func() {
-			if err := c.handle(msg); err != nil {
-				log.Printf("handle: %v", err)
+			if err := c.process(ctx, msg); err != nil {
+				log.Printf("process: %v", err)
 			} else if err := msg.Conn.Ack(msg); err != nil {
 				// 受信した接続が切れていれば失敗する。別の接続では ack を返せない。
 				log.Printf("ack: %v", err)
@@ -148,6 +159,31 @@ func (c *Client) dispatch(ctx context.Context, queue <-chan *stomp.Message, acce
 			<-slots
 		})
 	}
+}
+
+// process は msg を処理する。同じ DedupKey のメッセージを処理済みなら、何もせずに nil を返す。
+func (c *Client) process(ctx context.Context, msg *stomp.Message) error {
+	if c.cfg.DedupKey == nil {
+		return c.handle(msg)
+	}
+	key, err := c.cfg.DedupKey(msg)
+	if err != nil {
+		return fmt.Errorf("dedup key: %w", err)
+	}
+	if key == "" { // 値のないメッセージ同士を重複とみなして捨てないようにする
+		return errors.New("dedup key is empty")
+	}
+	if !c.dedup.begin(key) {
+		log.Printf("duplicate message skipped: %q", key)
+		return nil
+	}
+	if err := ctx.Err(); err != nil { // begin で待っている間にキャンセルされたら、新しい処理は始めない
+		c.dedup.end(key, false)
+		return err
+	}
+	err = c.handle(msg)
+	c.dedup.end(key, err == nil)
+	return err
 }
 
 // receive は destination を購読し、受信したメッセージを queue に入れる。
