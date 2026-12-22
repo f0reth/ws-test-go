@@ -14,7 +14,11 @@ go run ./cmd/client echo  # 入力した行を送信し、返信を表示（Ctrl
 go run ./cmd/client time  # 時刻を受信し続ける（Ctrl+C で終了）
 go run ./cmd/client stomp # STOMP で時刻を受信して処理し続ける（Ctrl+C で終了）
 go test ./...
+golangci-lint run         # 静的解析とフォーマットの確認（設定は .golangci.yml）
+golangci-lint fmt         # フォーマット
 ```
+
+[golangci-lint](https://golangci-lint.run/docs/welcome/install/) は v2 を使う（Windows なら `scoop install golangci-lint`）。
 
 受信データの処理は、`/echo` は `cmd/server/main.go`、`/stomp` は `cmd/client/main.go` の `process` に書く。`/stomp` のデータの構造体は `internal/protocol/protocol.go` の `TimeMessage` で、JSON からの変換は `cmd/client/main.go` の `decode` に書く。重複判定のキーには `id` を使う。JSON として読めないデータと `id` のないデータは、処理せずに NACK を返す。
 

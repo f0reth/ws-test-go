@@ -51,7 +51,7 @@ func (c *Client[T]) process(msg *stomp.Message) error {
 		return errors.New("dedup key is empty")
 	}
 	succeeded, seen := c.succeeded.LoadOrStore(key, false)
-	if succeeded.(bool) {
+	if succeeded == true {
 		log.Printf("duplicate message skipped: %q", key)
 		return nil
 	}

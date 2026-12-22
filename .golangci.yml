@@ -1,0 +1,119 @@
+version: "2"
+
+run:
+  timeout: 10m
+  tests: true
+  allow-parallel-runners: true
+
+formatters:
+  enable:
+    - goimports
+    - gofumpt
+  exclusions:
+    generated: lax
+    paths:
+      - '.*\.pb\.go$'
+      - '(^|/|\\)mock_.*\.go$'
+      - '(^|/|\\)vendor(/|\\)'
+      - '(^|/|\\)internal/api(/|\\)'
+  settings:
+    gofumpt:
+      module-path: ws-test # ドットがなく、標準ライブラリと誤認されるため
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - gosec
+    - bidichk
+    - nosprintfhostport
+    - unconvert
+    - predeclared
+    - nolintlint
+    - gocritic
+    - revive
+    - modernize
+    - usestdlibvars
+    - sloglint
+    - loggercheck
+    - protogetter
+    - testifylint
+    - usetesting
+    - thelper
+    - gocognit
+  exclusions:
+    generated: lax
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gocognit
+          - gosec
+          - revive
+    paths:
+      - '.*\.pb\.go$'
+      - '(^|/|\\)mock_.*\.go$'
+      - '(^|/|\\)vendor(/|\\)'
+      - '(^|/|\\)internal/api(/|\\)'
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1000"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+      exclude-functions: # 切断時のエラーには対処のしようがない
+        - (*github.com/coder/websocket.Conn).Close
+        - (*github.com/coder/websocket.Conn).CloseNow
+        - (*github.com/go-stomp/stomp/v3.Conn).MustDisconnect
+    unused:
+      parameters-are-used: true
+    revive:
+      rules:
+        - name: indent-error-flow
+        - name: superfluous-else
+        - name: var-naming
+        - name: receiver-naming
+        - name: blank-imports
+        - name: early-return
+        - name: unnecessary-stmt
+    gocritic:
+      disable-all: true
+      enabled-checks:
+        - ruleguard
+      enabled-tags:
+        - diagnostic
+        - performance
+      settings:
+        rangeValCopy:
+          sizeThreshold: 256
+          skipTestFuncs: true
+        hugeParam:
+          sizeThreshold: 300
+    gosec:
+      excludes:
+        - G104 # errcheck と重複
+        - G304
+        - G306
+        - G706 # 出力するパスは登録済みのものだけ
+    gocognit:
+      min-complexity: 20
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

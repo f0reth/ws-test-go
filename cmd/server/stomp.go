@@ -48,7 +48,7 @@ func (s *server) stomp(ctx context.Context, conn *websocket.Conn) error {
 				return err
 			}
 			if err != nil {
-				session.write(frame.New(frame.ERROR, frame.Message, err.Error()))
+				err = errors.Join(err, session.write(frame.New(frame.ERROR, frame.Message, err.Error())))
 				conn.Close(websocket.StatusPolicyViolation, "")
 				return err
 			}
@@ -86,7 +86,9 @@ type stompSession struct {
 
 // f が nil なら heart-beat を送る。
 func (s *stompSession) write(f *frame.Frame) error {
-	s.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := s.conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
 	return s.writer.Write(f)
 }
 

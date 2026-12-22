@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	addr            = "localhost:8080"
-	writeTimeout    = 10 * time.Second // 超えると接続が切れる
-	shutdownTimeout = 30 * time.Second
+	addr              = "localhost:8080"
+	readHeaderTimeout = 10 * time.Second
+	writeTimeout      = 10 * time.Second // 超えると接続が切れる
+	shutdownTimeout   = 30 * time.Second
 )
 
 var errShutdown = errors.New("server shutdown")
@@ -52,7 +53,7 @@ func run(ctx context.Context, ln net.Listener, process func(context.Context, []b
 	mux.HandleFunc("/echo", s.serve(s.echo))
 	mux.HandleFunc("/time", s.serve(s.sendTime))
 	mux.HandleFunc("/stomp", s.serve(s.stomp, protocol.STOMPSubprotocol))
-	httpServer := &http.Server{Handler: mux}
+	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.Serve(ln) }()
