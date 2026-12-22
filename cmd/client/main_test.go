@@ -177,7 +177,7 @@ func TestReconnectsWhenServerStopsResponding(t *testing.T) {
 		<-connected
 		start := time.Now()
 		<-connected
-		if got, want := time.Since(start), pingInterval+pingTimeout+reconnect.DefaultConfig().MinBackoff; got != want {
+		if got, want := time.Since(start), pingInterval+pingTimeout+reconnect.MinBackoff; got != want {
 			t.Errorf("reconnected after %v, want %v", got, want)
 		}
 		time.Sleep(time.Minute)

@@ -41,15 +41,11 @@ func main() {
 	case "time":
 		runTime(ctx, serverURL+"/time", os.Stdout)
 	case "stomp":
-		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, stompclient.Handler[protocol.TimeMessage]{
+		stompclient.New(serverURL+"/stomp", protocol.TimeTopic, stompclient.Handler[protocol.TimeMessage]{
 			Decode:  decode,
 			Key:     func(m protocol.TimeMessage) string { return m.ID },
 			Process: process,
-		}, stompclient.DefaultConfig())
-		if err != nil {
-			log.Fatal(err)
-		}
-		client.Run(ctx)
+		}, stompclient.DefaultConfig()).Run(ctx)
 	default:
 		log.Fatal("usage: client echo|time|stomp")
 	}
@@ -79,13 +75,13 @@ func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {
 			log.Printf("read input: %v", err)
 		}
 	}()
-	reconnect.Run(inputCtx, url, reconnect.DefaultConfig(), func(conn *websocket.Conn) error {
+	reconnect.Run(inputCtx, url, func(conn *websocket.Conn) error {
 		return communicate(ctx, conn, lines, out)
 	})
 }
 
 func runTime(ctx context.Context, url string, out io.Writer) {
-	reconnect.Run(ctx, url, reconnect.DefaultConfig(), func(conn *websocket.Conn) error {
+	reconnect.Run(ctx, url, func(conn *websocket.Conn) error {
 		return communicate(ctx, conn, nil, out)
 	})
 }

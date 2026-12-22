@@ -3,9 +3,9 @@ package stompclient
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"ws-test/internal/protocol"
@@ -26,28 +26,28 @@ type Client[T any] struct {
 	destination string
 	handler     Handler[T]
 	cfg         Config
-	dedup       *dedup
+	succeeded   sync.Map // キーごとの bool。false なら処理中
 }
 
-func New[T any](url, destination string, handler Handler[T], cfg Config) (*Client[T], error) {
-	if handler.Decode == nil || handler.Process == nil {
-		return nil, errors.New("stompclient: Decode and Process are required")
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("stompclient: invalid config: %w", err)
-	}
-	return &Client[T]{url: url, destination: destination, handler: handler, cfg: cfg, dedup: newDedup(cfg.DedupTTL)}, nil
+func New[T any](url, destination string, handler Handler[T], cfg Config) *Client[T] {
+	return &Client[T]{url: url, destination: destination, handler: handler, cfg: cfg}
 }
 
 func (c *Client[T]) Run(ctx context.Context) {
-	q := c.startWorkers(ctx)
-	reconnect.Run(ctx, c.url, c.cfg.Reconnect, func(ws *websocket.Conn) error {
-		return c.receive(ctx, ws, q)
+	// 再接続しても処理中・待機中のメッセージを保持する。
+	queue := make(chan *stomp.Message, c.cfg.QueueSize)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.work(ctx, queue)
+	}()
+	reconnect.Run(ctx, c.url, func(ws *websocket.Conn) error {
+		return c.receive(ctx, ws, queue, done)
 	}, protocol.STOMPSubprotocol)
-	<-q.done
+	<-done
 }
 
-func (c *Client[T]) receive(ctx context.Context, ws *websocket.Conn, q *workQueue) error {
+func (c *Client[T]) receive(ctx context.Context, ws *websocket.Conn, queue chan<- *stomp.Message, done <-chan struct{}) error {
 	defer ws.CloseNow()
 
 	// キャンセル後も処理中のメッセージの ack を送って正常に切断できるよう、通信に ctx は使わない。
@@ -64,18 +64,9 @@ func (c *Client[T]) receive(ctx context.Context, ws *websocket.Conn, q *workQueu
 	if err != nil {
 		return err
 	}
-	// 受信を止めると go-stomp の送信も止まるため、破棄分の NACK は別に送る。
-	nacks := make(chan *stomp.Message)
-	go sendNacks(connCtx, conn, nacks)
-	var pending []*stomp.Message
 	for {
-		var next *stomp.Message
-		var send chan<- *stomp.Message // 送るものがなければ nil のままにして選ばれないようにする
-		if len(pending) > 0 {
-			next, send = pending[0], nacks
-		}
 		select {
-		case <-q.done:
+		case <-done:
 			return disconnect(conn, sub)
 		case msg, ok := <-sub.C:
 			if !ok {
@@ -84,42 +75,22 @@ func (c *Client[T]) receive(ctx context.Context, ws *websocket.Conn, q *workQueu
 			if msg.Err != nil {
 				return msg.Err
 			}
-			if !q.enqueue(msg) {
+			// 受信を止めると切断を検知できないため、キューが空くのを待たない。
+			select {
+			case queue <- msg:
+			default:
 				log.Print("queue is full; message dropped")
-				pending = append(pending, msg)
+				respond(msg, false)
 			}
-		case send <- next:
-			pending = pending[1:]
-		}
-	}
-}
-
-func sendNacks(ctx context.Context, conn *stomp.Conn, nacks <-chan *stomp.Message) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg := <-nacks:
-			// 送信キューが埋まると go-stomp は切断も時間切れまで待たせる。
-			for ctx.Err() == nil && conn.Stats().CurrentWriteChanSize > 0 {
-				time.Sleep(time.Millisecond)
-			}
-			if ctx.Err() != nil {
-				return
-			}
-			respond(msg, false)
 		}
 	}
 }
 
 // go-stomp は書き込み中に読み取りタイムアウトを検出できない。
-type writeTimeoutConn struct {
-	net.Conn
-	timeout time.Duration
-}
+type writeTimeoutConn struct{ net.Conn }
 
 func (c writeTimeoutConn) Write(p []byte) (int, error) {
-	if err := c.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+	if err := c.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 		return 0, err
 	}
 	// 残しておくと、期限が次の書き込みと重なったときに正常な接続が切れる。
@@ -128,17 +99,19 @@ func (c writeTimeoutConn) Write(p []byte) (int, error) {
 }
 
 func (c *Client[T]) connect(ctx context.Context, conn net.Conn) (*stomp.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	opts := append([]func(*stomp.Conn) error{
 		stomp.ConnOpt.AcceptVersion(stomp.V12),
-		stomp.ConnOpt.HeartBeat(c.cfg.HeartBeatInterval, c.cfg.ReadTimeout),
+		stomp.ConnOpt.HeartBeat(heartBeatInterval, readTimeout),
 		// ライブラリの既定では、送信が5秒早まり、受信を5秒長く待つ。
 		stomp.ConnOpt.HeartBeatError(0),
 		stomp.ConnOpt.HeartBeatGracePeriodMultiplier(1.5),
-		stomp.ConnOpt.DisconnectReceiptTimeout(c.cfg.DisconnectTimeout),
+		stomp.ConnOpt.DisconnectReceiptTimeout(disconnectTimeout),
+		// 送信待ちのフレーム数。破棄が続いて埋まると、NACK が受信を止め、受信が止まると送信も進まない。
+		stomp.ConnOpt.WriteChannelCapacity(1024),
 	}, c.cfg.ConnOpts...)
-	return stomp.ConnectWithContext(ctx, writeTimeoutConn{conn, c.cfg.WriteTimeout}, opts...)
+	return stomp.ConnectWithContext(ctx, writeTimeoutConn{conn}, opts...)
 }
 
 func disconnect(conn *stomp.Conn, sub *stomp.Subscription) error {

@@ -13,12 +13,6 @@ import (
 	"github.com/coder/websocket"
 )
 
-var testConfig = Config{
-	DialTimeout: 10 * time.Second,
-	MinBackoff:  time.Second,
-	MaxBackoff:  4 * time.Second,
-}
-
 func accept(w http.ResponseWriter, r *http.Request) {
 	if conn, err := websocket.Accept(w, r, nil); err == nil {
 		defer conn.CloseNow()
@@ -30,17 +24,20 @@ func TestBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		url := testserver.Start(t, accept)
 		sessions := []struct{ duration, wantBackoff time.Duration }{
-			{0, 1 * time.Second},
-			{0, 2 * time.Second},
-			{0, 4 * time.Second},
-			{0, 4 * time.Second},
-			{testConfig.MaxBackoff - 1, 4 * time.Second},
-			{testConfig.MaxBackoff, 1 * time.Second},
-			{0, 2 * time.Second},
+			{0, MinBackoff},
+			{0, 2 * MinBackoff},
+			{0, 4 * MinBackoff},
+			{0, 8 * MinBackoff},
+			{0, 16 * MinBackoff},
+			{0, 32 * MinBackoff},
+			{0, MaxBackoff},
+			{MaxBackoff - 1, MaxBackoff},
+			{MaxBackoff, MinBackoff},
+			{0, 2 * MinBackoff},
 		}
 		n := 0
 		var closed time.Time
-		Run(t.Context(), url, testConfig, func(conn *websocket.Conn) error {
+		Run(t.Context(), url, func(conn *websocket.Conn) error {
 			defer conn.CloseNow()
 			if n > 0 {
 				if got, want := time.Since(closed), sessions[n-1].wantBackoff; got != want {
@@ -76,10 +73,10 @@ func TestRetriesFailedDials(t *testing.T) {
 			}
 		})
 		start := time.Now()
-		Run(t.Context(), url, testConfig, func(conn *websocket.Conn) error {
+		Run(t.Context(), url, func(conn *websocket.Conn) error {
 			return conn.CloseNow()
 		})
-		if got, want := time.Since(start), testConfig.DialTimeout+3*testConfig.MinBackoff; got != want {
+		if got, want := time.Since(start), DialTimeout+3*MinBackoff; got != want {
 			t.Errorf("connected after %v, want %v", got, want)
 		}
 	})
@@ -90,11 +87,11 @@ func TestCancelStopsWaiting(t *testing.T) {
 		url := testserver.Start(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), testConfig.MinBackoff/2)
+		ctx, cancel := context.WithTimeout(t.Context(), MinBackoff/2)
 		defer cancel()
 		start := time.Now()
-		Run(ctx, url, testConfig, func(*websocket.Conn) error { return nil })
-		if got, want := time.Since(start), testConfig.MinBackoff/2; got != want {
+		Run(ctx, url, func(*websocket.Conn) error { return nil })
+		if got, want := time.Since(start), MinBackoff/2; got != want {
 			t.Errorf("stopped after %v, want %v", got, want)
 		}
 	})
