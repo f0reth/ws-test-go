@@ -15,25 +15,31 @@ import (
 	"github.com/go-stomp/stomp/v3"
 )
 
-type Client struct {
+type Handler[T any] struct {
+	Decode  func(*stomp.Message) (T, error)
+	Key     func(T) string // 処理に成功したキーは DedupTTL の間、再処理を省く。nil なら重複を判定しない。
+	Process func(T) error
+}
+
+type Client[T any] struct {
 	url         string
 	destination string
-	handle      func(*stomp.Message) error
+	handler     Handler[T]
 	cfg         Config
 	dedup       *dedup
 }
 
-func New(url, destination string, handle func(*stomp.Message) error, cfg Config) (*Client, error) {
-	if handle == nil {
-		return nil, errors.New("stompclient: handle is nil")
+func New[T any](url, destination string, handler Handler[T], cfg Config) (*Client[T], error) {
+	if handler.Decode == nil || handler.Process == nil {
+		return nil, errors.New("stompclient: Decode and Process are required")
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("stompclient: invalid config: %w", err)
 	}
-	return &Client{url: url, destination: destination, handle: handle, cfg: cfg, dedup: newDedup(cfg.DedupTTL)}, nil
+	return &Client[T]{url: url, destination: destination, handler: handler, cfg: cfg, dedup: newDedup(cfg.DedupTTL)}, nil
 }
 
-func (c *Client) Run(ctx context.Context) {
+func (c *Client[T]) Run(ctx context.Context) {
 	q := c.startWorkers(ctx)
 	reconnect.Run(ctx, c.url, c.cfg.Reconnect, func(ws *websocket.Conn) error {
 		return c.receive(ctx, ws, q)
@@ -41,7 +47,7 @@ func (c *Client) Run(ctx context.Context) {
 	<-q.done
 }
 
-func (c *Client) receive(ctx context.Context, ws *websocket.Conn, q *workQueue) error {
+func (c *Client[T]) receive(ctx context.Context, ws *websocket.Conn, q *workQueue) error {
 	defer ws.CloseNow()
 
 	// キャンセル後も処理中のメッセージの ack を送って正常に切断できるよう、通信に ctx は使わない。
@@ -121,7 +127,7 @@ func (c writeTimeoutConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-func (c *Client) connect(ctx context.Context, conn net.Conn) (*stomp.Conn, error) {
+func (c *Client[T]) connect(ctx context.Context, conn net.Conn) (*stomp.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
 	defer cancel()
 	opts := append([]func(*stomp.Conn) error{

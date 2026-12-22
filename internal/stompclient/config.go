@@ -15,7 +15,6 @@ type Config struct {
 	Concurrency int
 	QueueSize   int
 
-	DedupKey func(*stomp.Message) (string, error)
 	// 処理成功から再送分の処理開始までの時間（キューの待ち時間を含む）より長くする。
 	DedupTTL time.Duration
 

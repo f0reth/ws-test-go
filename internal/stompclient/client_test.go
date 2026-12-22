@@ -101,9 +101,16 @@ type testClient struct {
 	done   <-chan struct{}
 }
 
-func start(t *testing.T, url string, cfg Config, handle func(*stomp.Message) error) testClient {
+func decodeBody(msg *stomp.Message) (string, error) { return string(msg.Body), nil }
+
+func start(t *testing.T, url string, cfg Config, process func(string) error) testClient {
 	t.Helper()
-	client, err := New(url, testDestination, handle, cfg)
+	return startHandler(t, url, cfg, Handler[string]{Decode: decodeBody, Process: process})
+}
+
+func startHandler(t *testing.T, url string, cfg Config, handler Handler[string]) testClient {
+	t.Helper()
+	client, err := New(url, testDestination, handler, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +137,7 @@ func TestProcessesConcurrentlyUpToLimit(t *testing.T) {
 
 	var running, peak atomic.Int32
 	processed := make(chan struct{}, cfg.Concurrency*3)
-	client := start(t, url, cfg, func(*stomp.Message) error {
+	client := start(t, url, cfg, func(string) error {
 		n := running.Add(1)
 		defer running.Add(-1)
 		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
@@ -161,8 +168,8 @@ func TestReconnectsWithoutInterruptingProcessing(t *testing.T) {
 
 	release, finished := make(chan struct{}), make(chan struct{}, 3)
 	reconnected := make(chan struct{})
-	client := start(t, url, cfg, func(msg *stomp.Message) error {
-		if string(msg.Body) == "1" {
+	client := start(t, url, cfg, func(body string) error {
+		if body == "1" {
 			close(reconnected)
 		}
 		<-release
@@ -195,9 +202,9 @@ func TestDropsOnlyMessagesOverCapacity(t *testing.T) {
 			})
 
 			release, processed := make(chan struct{}), make(chan string, capacity+5)
-			client := start(t, url, cfg, func(msg *stomp.Message) error {
+			client := start(t, url, cfg, func(body string) error {
 				<-release
-				processed <- string(msg.Body)
+				processed <- body
 				return nil
 			})
 			wait(t, reconnected)
@@ -226,8 +233,8 @@ func TestAcksAfterProcessing(t *testing.T) {
 	})
 
 	release := map[string]chan struct{}{"0": make(chan struct{}), "1": make(chan struct{})}
-	client := start(t, url, testConfig(), func(msg *stomp.Message) error {
-		<-release[string(msg.Body)]
+	client := start(t, url, testConfig(), func(body string) error {
+		<-release[body]
 		return nil
 	})
 	for _, body := range []string{"1", "0"} {
@@ -252,8 +259,8 @@ func TestNacksFailedMessages(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.Concurrency = 1 // 届いた順に処理させる
-	client := start(t, url, cfg, func(msg *stomp.Message) error {
-		if string(msg.Body) == "0" {
+	client := start(t, url, cfg, func(body string) error {
+		if body == "0" {
 			return errors.New("failed")
 		}
 		return nil
@@ -279,7 +286,7 @@ func TestNacksLargeBacklogWithoutReconnecting(t *testing.T) {
 	cfg := testConfig()
 	cfg.Concurrency, cfg.QueueSize = 1, 0
 	release := make(chan struct{})
-	client := start(t, url, cfg, func(*stomp.Message) error {
+	client := start(t, url, cfg, func(string) error {
 		<-release
 		return nil
 	})
@@ -311,7 +318,7 @@ func TestReconnectsPromptlyWithUnsentNacks(t *testing.T) {
 	cfg := testConfig()
 	cfg.Reconnect.MaxBackoff = cfg.Reconnect.MinBackoff
 	release := make(chan struct{})
-	client := start(t, url, cfg, func(*stomp.Message) error {
+	client := start(t, url, cfg, func(string) error {
 		<-release
 		return nil
 	})
@@ -339,7 +346,7 @@ func TestFreesCapacityAfterProcessing(t *testing.T) {
 
 		cfg := testConfig()
 		cfg.Concurrency, cfg.QueueSize = 1, 0
-		client := start(t, url, cfg, func(*stomp.Message) error { return nil })
+		client := start(t, url, cfg, func(string) error { return nil })
 		for i := range 3 {
 			if got := wait(t, responses); got != frame.ACK {
 				t.Errorf("message %d: got %s, want ACK", i, got)
@@ -349,7 +356,7 @@ func TestFreesCapacityAfterProcessing(t *testing.T) {
 	})
 }
 
-func sameKey(*stomp.Message) (string, error) { return "same", nil }
+func sameKey(string) string { return "same" }
 
 func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	redelivered, acks := make(chan struct{}), make(chan string, 1)
@@ -367,14 +374,13 @@ func TestProcessesRedeliveredMessageOnce(t *testing.T) {
 	})
 
 	cfg := testConfig()
-	cfg.DedupKey = sameKey
 	release := make(chan struct{})
 	var processed atomic.Int32
-	client := start(t, url, cfg, func(*stomp.Message) error {
+	client := startHandler(t, url, cfg, Handler[string]{Decode: decodeBody, Key: sameKey, Process: func(string) error {
 		processed.Add(1)
 		<-release
 		return nil
-	})
+	}})
 	wait(t, redelivered)
 	select {
 	case got := <-acks:
@@ -408,14 +414,13 @@ func TestDuplicateIsProcessedAgainOnlyAfterFailure(t *testing.T) {
 
 			cfg := testConfig()
 			cfg.Concurrency = 1 // 1件目の処理が終わってから2件目を取り出させる
-			cfg.DedupKey = sameKey
 			var processed atomic.Int32
-			client := start(t, url, cfg, func(*stomp.Message) error {
+			client := startHandler(t, url, cfg, Handler[string]{Decode: decodeBody, Key: sameKey, Process: func(string) error {
 				if processed.Add(1) == 1 {
 					return tt.first
 				}
 				return nil
-			})
+			}})
 			for _, want := range tt.want {
 				if got := wait(t, responses); got != want {
 					t.Errorf("got %s, want %s", got, want)
@@ -432,7 +437,6 @@ func TestDuplicateIsProcessedAgainOnlyAfterFailure(t *testing.T) {
 func TestForgetsSucceededKeyAfterTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := testConfig()
-		cfg.DedupKey = sameKey
 		responses := make(chan string, 1)
 		url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
 			s := accept(ctx, ws)
@@ -449,11 +453,11 @@ func TestForgetsSucceededKeyAfterTTL(t *testing.T) {
 		})
 
 		var processed atomic.Int32
-		client := start(t, url, cfg, func(*stomp.Message) error {
+		client := startHandler(t, url, cfg, Handler[string]{Decode: decodeBody, Key: sameKey, Process: func(string) error {
 			processed.Add(1)
 			time.Sleep(2 * cfg.DedupTTL) // TTL は処理が終わってから数える
 			return nil
-		})
+		}})
 		for i, want := range []int32{1, 1, 2} {
 			if got := <-responses; got != frame.ACK {
 				t.Errorf("message %d: got %s, want ACK", i, got)
@@ -476,11 +480,11 @@ func TestDuplicatesShareResultWithoutBlockingWorkers(t *testing.T) {
 				cfg := testConfig()
 				duplicates := cfg.Concurrency + 1
 				other := strconv.Itoa(duplicates) // 最後に届く、重複ではないメッセージ
-				cfg.DedupKey = func(msg *stomp.Message) (string, error) {
-					if string(msg.Body) == other {
-						return "other", nil
+				key := func(body string) string {
+					if body == other {
+						return "other"
 					}
-					return "same", nil
+					return "same"
 				}
 				responses := make(chan string, duplicates+1)
 				url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
@@ -489,14 +493,14 @@ func TestDuplicatesShareResultWithoutBlockingWorkers(t *testing.T) {
 
 				release := make(chan struct{})
 				var processed atomic.Int32
-				client := start(t, url, cfg, func(msg *stomp.Message) error {
-					if string(msg.Body) == other {
+				client := startHandler(t, url, cfg, Handler[string]{Decode: decodeBody, Key: key, Process: func(body string) error {
+					if body == other {
 						return nil
 					}
 					processed.Add(1)
 					<-release
 					return tt.err
-				})
+				}})
 				if got, want := wait(t, responses), "ACK ack-"+other; got != want {
 					t.Fatalf("got %s, want %s", got, want)
 				}
@@ -520,7 +524,7 @@ func TestDuplicatesShareResultWithoutBlockingWorkers(t *testing.T) {
 	}
 }
 
-func TestNacksMessagesWithoutDedupKey(t *testing.T) {
+func TestNacksUndecodableMessagesAndEmptyKeys(t *testing.T) {
 	responses := make(chan string, 3)
 	url := testserver.StartWebSocket(t, func(ctx context.Context, _ int32, ws *websocket.Conn) {
 		serve(ctx, ws, 3).forwardResponses(responses)
@@ -528,20 +532,24 @@ func TestNacksMessagesWithoutDedupKey(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.Concurrency = 1 // 届いた順に処理させる
-	cfg.DedupKey = func(msg *stomp.Message) (string, error) {
-		switch string(msg.Body) {
-		case "0":
-			return "", errors.New("invalid")
-		case "1":
-			return "", nil
+	decode := func(msg *stomp.Message) (string, error) {
+		body := string(msg.Body)
+		if body == "0" {
+			return body, errors.New("invalid")
 		}
-		return "key", nil
+		return body, nil
+	}
+	key := func(body string) string {
+		if body == "1" {
+			return ""
+		}
+		return "key"
 	}
 	processed := make(chan string, 3)
-	client := start(t, url, cfg, func(msg *stomp.Message) error {
-		processed <- string(msg.Body)
+	client := startHandler(t, url, cfg, Handler[string]{Decode: decode, Key: key, Process: func(body string) error {
+		processed <- body
 		return nil
-	})
+	}})
 	if got := wait(t, processed); got != "2" {
 		t.Errorf("processed %s, want 2", got)
 	}
@@ -580,7 +588,7 @@ func TestCancelAcksRunningTasksBeforeDisconnect(t *testing.T) {
 
 		var processed atomic.Int32
 		release := make(chan struct{})
-		client := start(t, url, cfg, func(*stomp.Message) error {
+		client := start(t, url, cfg, func(string) error {
 			processed.Add(1)
 			<-release
 			return nil
@@ -625,7 +633,7 @@ func TestCancelWhileDisconnectedWaitsForRunningTasks(t *testing.T) {
 			<-started
 		})
 
-		client := start(t, url, cfg, func(*stomp.Message) error {
+		client := start(t, url, cfg, func(string) error {
 			close(started)
 			<-release
 			return nil
@@ -655,7 +663,7 @@ func TestStopsWithoutDisconnectReceipt(t *testing.T) {
 		})
 
 		cfg := testConfig()
-		client := start(t, url, cfg, func(*stomp.Message) error { return nil })
+		client := start(t, url, cfg, func(string) error { return nil })
 		time.Sleep(time.Second)
 		client.cancel()
 		canceled := time.Now()
@@ -728,7 +736,7 @@ func TestReconnectsWhenServerHangs(t *testing.T) {
 
 				release := make(chan struct{})
 				started := time.Now()
-				client := start(t, url, cfg, func(*stomp.Message) error {
+				client := start(t, url, cfg, func(string) error {
 					<-release
 					return nil
 				})
@@ -780,7 +788,7 @@ func TestSendsHeartBeats(t *testing.T) {
 
 		cfg := testConfig()
 		started := time.Now()
-		client := start(t, url, cfg, func(*stomp.Message) error { return nil })
+		client := start(t, url, cfg, func(string) error { return nil })
 		for i := range 3 {
 			<-beats
 			if got, want := time.Since(started), time.Duration(i+1)*cfg.HeartBeatInterval; got != want {
@@ -802,7 +810,7 @@ func TestHandshake(t *testing.T) {
 
 	cfg := testConfig()
 	cfg.ConnOpts = []func(*stomp.Conn) error{stomp.ConnOpt.Login("user", "pass")}
-	client := start(t, url, cfg, func(*stomp.Message) error { return nil })
+	client := start(t, url, cfg, func(string) error { return nil })
 	if got := wait(t, subprotocol); got != protocol.STOMPSubprotocol {
 		t.Errorf("got subprotocol %q, want %q", got, protocol.STOMPSubprotocol)
 	}
@@ -824,9 +832,11 @@ func TestHandshake(t *testing.T) {
 }
 
 func TestNewValidates(t *testing.T) {
-	handle := func(*stomp.Message) error { return nil }
-	if _, err := New("", testDestination, nil, DefaultConfig()); err == nil {
-		t.Error("nil handle was accepted")
+	handler := Handler[string]{Decode: decodeBody, Process: func(string) error { return nil }}
+	for _, h := range []Handler[string]{{Decode: handler.Decode}, {Process: handler.Process}} {
+		if _, err := New("", testDestination, h, DefaultConfig()); err == nil {
+			t.Error("handler without Decode or Process was accepted")
+		}
 	}
 	for name, tt := range map[string]struct {
 		change func(*Config)
@@ -851,7 +861,7 @@ func TestNewValidates(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := DefaultConfig()
 			tt.change(&cfg)
-			_, err := New("", testDestination, handle, cfg)
+			_, err := New("", testDestination, handler, cfg)
 			if (err != nil) != (len(tt.want) > 0) {
 				t.Fatalf("got error %v, want fields %v", err, tt.want)
 			}

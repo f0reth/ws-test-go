@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -82,15 +83,18 @@ func TestStompClient(t *testing.T) {
 				if msg.Err != nil {
 					t.Fatal(msg.Err)
 				}
-				if got := string(msg.Body); got != want.Format(time.RFC3339) || !time.Now().Equal(want) {
-					t.Errorf("got %q at %v, want at %v", got, time.Now(), want)
+				var body protocol.TimeMessage
+				if err := json.Unmarshal(msg.Body, &body); err != nil {
+					t.Fatal(err)
 				}
-				// クライアントは、再接続しても message-id で重複を判定する。
-				id := msg.Header.Get(frame.MessageId)
-				if id == "" || ids[id] {
-					t.Errorf("missing or repeated message-id %q", id)
+				if !body.Time.Equal(want) || !time.Now().Equal(want) {
+					t.Errorf("got %v at %v, want at %v", body.Time, time.Now(), want)
 				}
-				ids[id] = true
+				// クライアントは、再接続してもボディの ID で重複を判定する。
+				if body.ID == "" || ids[body.ID] {
+					t.Errorf("missing or repeated id %q", body.ID)
+				}
+				ids[body.ID] = true
 				if err := respond(msg); err != nil {
 					t.Error(err)
 				}

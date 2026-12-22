@@ -17,7 +17,7 @@ type workQueue struct {
 	done     chan struct{}
 }
 
-func (c *Client) startWorkers(ctx context.Context) *workQueue {
+func (c *Client[T]) startWorkers(ctx context.Context) *workQueue {
 	limit := c.cfg.Concurrency + c.cfg.QueueSize
 	q := &workQueue{
 		messages: make(chan *stomp.Message, limit),
@@ -48,7 +48,7 @@ func (q *workQueue) enqueue(msg *stomp.Message) bool {
 	}
 }
 
-func (c *Client) work(ctx context.Context, q *workQueue) {
+func (c *Client[T]) work(ctx context.Context, q *workQueue) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -70,15 +70,16 @@ func (c *Client) work(ctx context.Context, q *workQueue) {
 }
 
 // 結果が決まったメッセージを返す。処理中のものと重複していれば、その処理が終わったときに一緒に返す。
-func (c *Client) process(msg *stomp.Message) ([]*stomp.Message, error) {
+func (c *Client[T]) process(msg *stomp.Message) ([]*stomp.Message, error) {
 	settled := []*stomp.Message{msg}
-	if c.cfg.DedupKey == nil {
-		return settled, c.handle(msg)
-	}
-	key, err := c.cfg.DedupKey(msg)
+	data, err := c.handler.Decode(msg)
 	if err != nil {
-		return settled, fmt.Errorf("dedup key: %w", err)
+		return settled, fmt.Errorf("decode: %w", err)
 	}
+	if c.handler.Key == nil {
+		return settled, c.handler.Process(data)
+	}
+	key := c.handler.Key(data)
 	if key == "" { // 値のないメッセージ同士を重複とみなさない
 		return settled, errors.New("dedup key is empty")
 	}
@@ -90,7 +91,7 @@ func (c *Client) process(msg *stomp.Message) ([]*stomp.Message, error) {
 		log.Printf("duplicate message skipped: %q", key)
 		return settled, nil
 	}
-	err = c.handle(msg)
+	err = c.handler.Process(data)
 	return append(settled, c.dedup.end(key, err == nil)...), err
 }
 

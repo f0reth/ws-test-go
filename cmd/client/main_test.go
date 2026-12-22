@@ -19,6 +19,7 @@ import (
 	"ws-test/internal/testserver"
 
 	"github.com/coder/websocket"
+	"github.com/go-stomp/stomp/v3"
 )
 
 func echo(ctx context.Context, conn *websocket.Conn) error {
@@ -47,6 +48,19 @@ func runWithTimeout(t *testing.T, ctx context.Context, url string, in io.Reader)
 	case <-time.After(10 * time.Second):
 		t.Fatal("timeout")
 		return ""
+	}
+}
+
+func TestDecode(t *testing.T) {
+	got, err := decode(&stomp.Message{Body: []byte(`{"id":"a","time":"2026-01-02T03:04:05Z"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (protocol.TimeMessage{ID: "a", Time: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}); got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if _, err := decode(&stomp.Message{Body: []byte("not json")}); err == nil {
+		t.Error("accepted a body that is not JSON")
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -40,9 +41,11 @@ func main() {
 	case "time":
 		runTime(ctx, serverURL+"/time", os.Stdout)
 	case "stomp":
-		cfg := stompclient.DefaultConfig()
-		cfg.DedupKey = dedupKey
-		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, process, cfg)
+		client, err := stompclient.New(serverURL+"/stomp", protocol.TimeTopic, stompclient.Handler[protocol.TimeMessage]{
+			Decode:  decode,
+			Key:     func(m protocol.TimeMessage) string { return m.ID },
+			Process: process,
+		}, stompclient.DefaultConfig())
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -52,14 +55,16 @@ func main() {
 	}
 }
 
-// 時間のかかる処理はここに書く。
-func process(msg *stomp.Message) error {
-	_, err := fmt.Printf("%s\n", msg.Body)
-	return err
+func decode(msg *stomp.Message) (protocol.TimeMessage, error) {
+	var m protocol.TimeMessage
+	err := json.Unmarshal(msg.Body, &m)
+	return m, err
 }
 
-func dedupKey(msg *stomp.Message) (string, error) {
-	return msg.Header.Get("message-id"), nil
+// 時間のかかる処理はここに書く。
+func process(m protocol.TimeMessage) error {
+	_, err := fmt.Println(m.ID, m.Time)
+	return err
 }
 
 func runEcho(ctx context.Context, url string, in io.Reader, out io.Writer) {

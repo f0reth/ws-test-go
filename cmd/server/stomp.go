@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -154,14 +155,17 @@ func (s *stompSession) sendTime(now time.Time) error {
 	if s.sub == "" {
 		return s.write(nil)
 	}
-	body := []byte(now.Format(time.RFC3339))
 	id := rand.Text()
+	body, err := json.Marshal(protocol.TimeMessage{ID: id, Time: now})
+	if err != nil {
+		return err
+	}
 	f := frame.New(frame.MESSAGE,
 		frame.Destination, protocol.TimeTopic,
 		frame.Subscription, s.sub,
 		frame.MessageId, id,
 		frame.Ack, id,
-		frame.ContentType, "text/plain",
+		frame.ContentType, "application/json",
 		frame.ContentLength, strconv.Itoa(len(body)))
 	f.Body = body
 	return s.write(f)
